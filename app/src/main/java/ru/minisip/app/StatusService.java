@@ -9,6 +9,10 @@ import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.drawable.Drawable;
+import android.graphics.drawable.Icon;
 import android.net.VpnService;
 import android.os.Build;
 import android.os.IBinder;
@@ -60,10 +64,10 @@ public final class StatusService extends Service {
      */
     private static String text(App app) {
         String vpn;
-        if (app.vpnUp) vpn = app.vpnAttempts > 0 ? "VPN: reconnecting" : "VPN: connected";
-        else if (app.vpnConnecting) vpn = "VPN: connecting";
+        if (app.vpnUp()) vpn = app.vpnAttempts() > 0 ? "VPN: reconnecting" : "VPN: connected";
+        else if (app.vpnConnecting()) vpn = "VPN: connecting";
         else vpn = "VPN: off";
-        return app.state != App.IDLE ? vpn + " | Call in progress" : vpn;
+        return app.state() != App.IDLE ? vpn + " | Call in progress" : vpn;
     }
 
     /**
@@ -71,7 +75,7 @@ public final class StatusService extends Service {
      * including the call controls (speaker / mute), so a toggle re-posts the notification.
      */
     private static String signature(App app) {
-        return text(app) + "|" + app.state + "|" + (app.isSpeakerOn() ? "1" : "0") + "|" + (app.isMuted() ? "1" : "0");
+        return text(app) + "|" + app.state() + "|" + (app.isSpeakerOn() ? "1" : "0") + "|" + (app.isMuted() ? "1" : "0");
     }
 
     private static PendingIntent action(Context ctx, String action, int code) {
@@ -95,7 +99,7 @@ public final class StatusService extends Service {
     @SuppressWarnings("deprecation")
     static Notification build(Context ctx) {
         App app = (App) ctx.getApplicationContext();
-        if (app.state != App.IDLE) return buildCall(ctx, app);
+        if (app.state() != App.IDLE) return buildCall(ctx, app);
         ctx.getSystemService(NotificationManager.class).createNotificationChannel(
                 new NotificationChannel(CHANNEL, "Status", NotificationManager.IMPORTANCE_LOW));
         Intent open = new Intent(ctx, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
@@ -107,11 +111,11 @@ public final class StatusService extends Service {
                 .setDeleteIntent(action(ctx, ACTION_REFRESH, 4))
                 .setContentIntent(PendingIntent.getActivity(ctx, 0, open,
                         PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT));
-        if (!(app.vpnUp || app.vpnConnecting)) {
+        if (!app.vpnActive()) {
             b.addAction(0, "Connect",
                     VpnService.prepare(ctx) == null ? action(ctx, ACTION_TOGGLE, 1) : consent(ctx));
         } else {
-            if (app.state == App.IDLE) b.addAction(0, "Disconnect", action(ctx, ACTION_TOGGLE, 1));
+            if (app.state() == App.IDLE) b.addAction(0, "Disconnect", action(ctx, ACTION_TOGGLE, 1));
             b.addAction(0, "Reconnect", action(ctx, ACTION_RECONNECT, 2));
         }
         return b.build();
@@ -146,7 +150,7 @@ public final class StatusService extends Service {
                 .setCategory(Notification.CATEGORY_CALL)
                 .setWhen(app.callStartMs())
                 .setShowWhen(true)
-                .setUsesChronometer(app.state == App.TALK)
+                .setUsesChronometer(app.state() == App.TALK)
                 .setContentIntent(open);
 
         if (Build.VERSION.SDK_INT >= 31) {
@@ -156,8 +160,8 @@ public final class StatusService extends Service {
                     .build();
             b.setStyle(Notification.CallStyle.forOngoingCall(person, hangup));
         }
-        b.addAction(R.drawable.ic_volume_up, app.isSpeakerOn() ? "Phone" : "Speaker", speaker);
-        b.addAction(app.isMuted() ? R.drawable.ic_mic_off : R.drawable.ic_mic, app.isMuted() ? "Unmute" : "Mute", mute);
+        b.addAction(new Notification.Action.Builder(dimIcon(ctx, R.drawable.ic_volume_up, app.isSpeakerOn()), app.isSpeakerOn() ? "Phone" : "Speaker", speaker).build());
+        b.addAction(new Notification.Action.Builder(dimIcon(ctx, app.isMuted() ? R.drawable.ic_mic_off : R.drawable.ic_mic, !app.isMuted()), app.isMuted() ? "Unmute" : "Mute", mute).build());
         if (Build.VERSION.SDK_INT < 31) b.addAction(R.drawable.ic_call_end, "Hang up", hangup);
         return b.build();
     }
@@ -169,6 +173,19 @@ public final class StatusService extends Service {
         return PendingIntent.getBroadcast(ctx, code,
                 new Intent(ctx, CallActionReceiver.class).setAction(action),
                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+    }
+
+    /** Action icon: dimmed alpha when "off", full alpha when "on". */
+    private static Icon dimIcon(Context ctx, int res, boolean on) {
+        Drawable d = ctx.getDrawable(res).mutate();
+        d.setAlpha(on ? 255 : 110);
+        int w = Math.max(1, d.getIntrinsicWidth());
+        int h = Math.max(1, d.getIntrinsicHeight());
+        Bitmap bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+        Canvas c = new Canvas(bmp);
+        d.setBounds(0, 0, w, h);
+        d.draw(c);
+        return Icon.createWithBitmap(bmp);
     }
 
     @Override
@@ -183,7 +200,7 @@ public final class StatusService extends Service {
         String action = intent == null ? null : intent.getAction();
         String msg = null;
         if (ACTION_TOGGLE.equals(action)) {
-            if (!(app.vpnUp || app.vpnConnecting) && PageStore.firstConfiguredVpnPage(this) < 0) {
+            if (!app.vpnActive() && PageStore.firstConfiguredVpnPage(this) < 0) {
                 msg = "VPN: page not configured";
                 Intent open = new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                 startActivity(open);

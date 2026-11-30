@@ -1,75 +1,51 @@
 package ru.minisip.app;
+import static ru.minisip.app.settings.UiKit.button;
+import static ru.minisip.app.settings.UiKit.card;
+import static ru.minisip.app.settings.UiKit.row;
+
 import android.Manifest;
-import android.content.ClipData;
-import android.content.ClipboardManager;
 import android.content.Context;
-import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
-import android.content.pm.ResolveInfo;
 import android.content.res.ColorStateList;
-import android.graphics.Color;
-import android.graphics.Paint;
-import android.graphics.Typeface;
-import android.graphics.drawable.GradientDrawable;
-import android.os.Build;
 import android.os.Bundle;
-import android.os.Handler;
-import android.os.Looper;
-import android.text.Editable;
-import android.text.InputType;
-import android.text.Layout;
-import android.text.SpannableString;
-import android.text.Spanned;
-import android.text.TextWatcher;
-import android.text.method.ScrollingMovementMethod;
-import android.text.style.RelativeSizeSpan;
-import android.util.TypedValue;
-import android.view.DragEvent;
-import android.view.Gravity;
 import android.view.LayoutInflater;
-import android.view.MenuItem;
-import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
-import android.view.Window;
-import android.view.WindowManager;
-import android.widget.EditText;
-import android.widget.HorizontalScrollView;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
-import android.widget.PopupMenu;
-import android.widget.TextView;
-import android.widget.Switch;
 import android.widget.Toast;
 
 import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
-import androidx.appcompat.app.AlertDialog;
-import androidx.core.widget.NestedScrollView;
 import androidx.fragment.app.Fragment;
 
 import com.google.android.material.button.MaterialButton;
 import com.google.android.material.card.MaterialCardView;
-import com.google.android.material.color.MaterialColors;
-import com.google.android.material.dialog.MaterialAlertDialogBuilder;
-import com.google.android.material.shape.ShapeAppearanceModel;
 import com.google.android.material.textfield.TextInputEditText;
-import com.google.android.material.textfield.TextInputLayout;
 
-import java.net.Inet4Address;
-import java.net.InetAddress;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
 import ru.minisip.R;
-import ru.minisip.log.LogFile;
-import ru.minisip.log.LogBuffer;
+import ru.minisip.app.settings.AppPicker;
+import ru.minisip.app.settings.CallHistory;
+import ru.minisip.app.settings.CardReorder;
+import ru.minisip.app.settings.DeleteReveal;
+import ru.minisip.app.settings.Dialer;
+import ru.minisip.app.settings.FieldBinder;
+import ru.minisip.app.settings.HostResolver;
+import ru.minisip.app.settings.LogSaver;
+import ru.minisip.app.settings.ReferDialog;
+import ru.minisip.app.settings.SipSection;
+import ru.minisip.app.settings.UiKit;
+import ru.minisip.app.settings.UpdateFooter;
+import ru.minisip.app.settings.VpnOptions;
+import ru.minisip.app.settings.VpnSection;
 import ru.minisip.update.Update;
 
 /**
@@ -79,69 +55,46 @@ import ru.minisip.update.Update;
 public final class SettingsFragment extends Fragment {
 
     private static final String ARG_PAGE = "page";
-    private final Handler gestureHandler = new Handler(Looper.getMainLooper());
+    /* Card tags are persisted in the "blockOrder" preference. */
+    private static final int CARD_SIP = 0;
+    private static final int CARD_CALL = 1;
+    private static final int CARD_VPN = 2;
+
     private App app;
-    
-    
+    private SharedPreferences prefs;
+    private int page;                  // page index; determines preferences file and connection permission
+    private FieldBinder fields;
+
+    /* View-bound references; cleared in onDestroyView. */
+    private SipSection sip;
+    private Dialer dialer;
+    private CallHistory callHistory;
+    private VpnSection vpn;
+    private UpdateFooter footer;
+    private DeleteReveal deleteReveal;
+    private LogView sipLog;
+    private LogView vpnLog;
+    private LogView updateLog;
+
+    private final Set<String> expandedSessions = new HashSet<>();
     /**
      * Bridges LogBuffer updates to call history display.
      */
     private final Runnable callLogUpdate = () -> {
-        if (app != null) {
-            updateCallHistory(app.callLog().text());
+        if (app != null && callHistory != null) {
+            callHistory.show(app.callLog().text());
         }
     };
-    private NestedScrollView callHistoryScroll;
-    private LinearLayout callHistoryContainer;
-    private LinearLayout callHistoryWrapper;
-    private final Set<String> expandedSessions = new HashSet<>();
-    private SharedPreferences prefs;
-    private int page;                  // page index; determines preferences file and connection permission
-    private boolean loading;           // fields being populated from preferences: suppress auto-save
-    private Runnable revealDeleteRunnable;
-    private float touchDownY;
-    private MaterialButton deleteBtn;
-    private MaterialCardView currentlyDraggedCard;
-    private TextInputEditText server, login, pass, number, vpnServer, vpnLogin, vpnPass, vpnKey, vpnCa, vpnHealthcheck, vpnPingInterval;
-    private TextView status, vpnStatus;
-    private final ActivityResultLauncher<String> micPermission = registerForActivityResult(
-            new ActivityResultContracts.RequestPermission(), granted -> {
-                if (!granted && status != null) status.setText("Microphone permission required");
-            });
-    private MaterialButton connect, disconnect, refersBtn, call, spkBtn, muteBtn, vpnConnect, vpnDisconnect, vpnAppsBtn, vpnMainBtn, vpnAdvancedBtn, sipAdvancedBtn;
     /**
      * Retained runnable reference to unregister callback in onPause.
      */
     private final Runnable renderer = this::render;
-    private LinearLayout vpnMainSpoilerContainer, vpnAdvancedSpoilerContainer, sipSpoilerContainer;
-    private LogView sipLog;
-    private LogView vpnLog;
-    /**
-     * Version label view; long press opens update channel dialog.
-     */
-    private TextView versionLabel;
-    private LogView updateLog;
-    /**
-     * Runnable posted on long press to trigger update channel dialog.
-     */
-    private final Runnable clearNumberRunnable = () -> {
-        if (number != null) number.setText("");
-    };
-    private final Runnable channelDialogRunnable = () -> {
-        if (isAdded()) showChannelDialog();
-    };
-    /* Pending log save runnable waiting for storage permission on Android <= 9.
-     */
-    private Runnable pendingSave;
-    /**
-     * Storage permission launcher for log persistence on Android <= 9.
-     */
-    private final ActivityResultLauncher<String> storagePermission = registerForActivityResult(
+    private final ActivityResultLauncher<String> micPermission = registerForActivityResult(
             new ActivityResultContracts.RequestPermission(), granted -> {
-                Runnable r = pendingSave;
-                pendingSave = null;
-                if (granted && r != null) r.run();
+                if (!granted && sip != null) sip.setStatus("Microphone permission required");
             });
+    /* Created during initialization: it registers the storage permission launcher. */
+    private final LogSaver logSaver = LogSaver.create(this);
 
     static SettingsFragment create(int page) {
         Bundle a = new Bundle();
@@ -149,101 +102,6 @@ public final class SettingsFragment extends Fragment {
         SettingsFragment f = new SettingsFragment();
         f.setArguments(a);
         return f;
-    }
-
-    private static boolean isIpv4(String s) {
-        return s != null && s.matches("^\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}$");
-    }
-
-    /**
-     * Constructs dual-state ColorStateList for enabled and disabled view states.
-     */
-    private static ColorStateList stateful(int enabled, int disabled) {
-        return new ColorStateList(
-                new int[][]{{android.R.attr.state_enabled}, {}},
-                new int[]{enabled, disabled});
-    }
-
-    private void applyToggleLook(MaterialButton b, boolean active, int iconRes) {
-    b.setIconResource(iconRes);
-    if (active) {
-        b.setShapeAppearanceModel(new ShapeAppearanceModel.Builder()
-                .setAllCornerSizes(dp(12)).build());
-        b.setBackgroundTintList(ColorStateList.valueOf(
-                MaterialColors.getColor(b, com.google.android.material.R.attr.colorPrimaryContainer)));
-        b.setIconTint(ColorStateList.valueOf(
-                MaterialColors.getColor(b, com.google.android.material.R.attr.colorOnPrimaryContainer)));
-        b.setStrokeWidth(0);
-    } else {
-        b.setShapeAppearanceModel(new ShapeAppearanceModel.Builder()
-                .setAllCornerSizes(ShapeAppearanceModel.PILL).build());
-        b.setBackgroundTintList(ColorStateList.valueOf(Color.TRANSPARENT));
-        b.setIconTint(ColorStateList.valueOf(
-                MaterialColors.getColor(b, com.google.android.material.R.attr.colorOnSurfaceVariant)));
-        b.setStrokeColor(ColorStateList.valueOf(
-                MaterialColors.getColor(b, com.google.android.material.R.attr.colorOutline)));
-        b.setStrokeWidth(dp(1));
-    }
-}
-
-    /**
-     * Applies pill or rounded rectangle style for speakerphone toggle button.
-     */
-    private void applySpkLook(MaterialButton b, boolean on, int iconRes) {
-        b.setIconResource(iconRes);
-        if (on) {
-            b.setShapeAppearanceModel(new ShapeAppearanceModel.Builder()
-                    .setAllCornerSizes(dp(12)).build());
-            b.setBackgroundTintList(ColorStateList.valueOf(
-                    MaterialColors.getColor(b, com.google.android.material.R.attr.colorPrimaryContainer)));
-            b.setIconTint(ColorStateList.valueOf(
-                    MaterialColors.getColor(b, com.google.android.material.R.attr.colorOnPrimaryContainer)));
-            b.setStrokeWidth(0);
-        } else {
-            b.setShapeAppearanceModel(new ShapeAppearanceModel.Builder()
-                    .setAllCornerSizes(ShapeAppearanceModel.PILL).build());
-            b.setBackgroundTintList(ColorStateList.valueOf(Color.TRANSPARENT));
-            b.setIconTint(ColorStateList.valueOf(
-                    MaterialColors.getColor(b, com.google.android.material.R.attr.colorOnSurfaceVariant)));
-            b.setStrokeColor(ColorStateList.valueOf(
-                    MaterialColors.getColor(b, com.google.android.material.R.attr.colorOutline)));
-            b.setStrokeWidth(dp(1));
-        }
-    }
-
-    /**
-     * Dynamically scales phone number text size between 10sp and 24sp to fit field width.
-     */
-    private void fitNumberText() {
-        if (number == null) return;
-        int avail = number.getWidth() - number.getPaddingLeft() - number.getPaddingRight();
-        if (avail <= 0) return;
-        float density = getResources().getDisplayMetrics().scaledDensity;
-        float sp = 24f;
-        Paint p = number.getPaint();
-        float old = p.getTextSize();
-        while (sp > 10f) {
-            p.setTextSize(sp * density);
-            if (p.measureText(text(number)) <= avail) break;
-            sp -= 1f;
-        }
-        p.setTextSize(old);
-        number.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
-    }
-
-    private static void setFieldEnabled(TextInputEditText field, boolean enabled) {
-        if (field != null) {
-            field.setEnabled(enabled);
-            field.setFocusable(enabled);
-            field.setFocusableInTouchMode(enabled);
-        }
-    }
-
-    private static MaterialCardView getCardByTag(int id, Block sip, Block call, Block vpn) {
-        if (id == 0) return sip.card;
-        if (id == 1) return call.card;
-        if (id == 2) return vpn.card;
-        return null;
     }
 
     private static String text(TextInputEditText e) {
@@ -256,6 +114,7 @@ public final class SettingsFragment extends Fragment {
         app = (App) requireActivity().getApplication();
         page = requireArguments().getInt(ARG_PAGE, 0);
         prefs = PageStore.prefs(requireContext(), page);       // each page has isolated preferences
+        fields = FieldBinder.create(prefs, this::onFieldSaved);
     }
 
     @NonNull
@@ -269,398 +128,150 @@ public final class SettingsFragment extends Fragment {
         int pad = dp(16);
         col.setPadding(pad, pad, pad, pad);
 
-        // --- Block 1: PBX Server Settings ---
-        Block sipBlock = createBlock(0);
-        sipLog = title(sipBlock.container, "SIP server settings", 0, app.sipLog());
+        View[] cards = {createSipCard(ctx), createCallCard(ctx), createVpnCard(ctx)};
+        // Adds cards to the layout in the saved order; long press drags them
+        CardReorder.attach(col, cards,
+                prefs.getString("blockOrder", CARD_SIP + "," + CARD_CALL + "," + CARD_VPN), dp(16),
+                order -> prefs.edit().putString("blockOrder", order).apply());
 
-        sipSpoilerContainer = new LinearLayout(ctx);
-        sipSpoilerContainer.setOrientation(LinearLayout.VERTICAL);
-        sipSpoilerContainer.setVisibility(View.GONE);
+        // Version string below all blocks. Long press (1 s) opens the update channel dialog.
+        addFooter(ctx, col);
+        MaterialButton deleteBtn = addDeleteButton(col);
 
-        server = field(sipSpoilerContainer, "Server", "host or host:port", prefs.getString("server", ""),
-                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI, false);
-        login = field(sipSpoilerContainer, "Login", null, prefs.getString("login", ""), InputType.TYPE_CLASS_TEXT, false);
-        pass = field(sipSpoilerContainer, "Password", null, prefs.getString("pass", ""),
-                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD, true);
+        // Auto-saves input field values immediately to sync profiles
+        forEachField(fields::autoSave);
 
-        sipAdvancedBtn = button(sipBlock.container, "SIP settings", true, v -> {
-            boolean show = sipSpoilerContainer.getVisibility() == View.GONE;
-            sipSpoilerContainer.setVisibility(show ? View.VISIBLE : View.GONE);
-            sipAdvancedBtn.setIconResource(show ? R.drawable.ic_expand_less : R.drawable.ic_expand_more);
-        });
-        sipAdvancedBtn.setIconResource(R.drawable.ic_expand_more);
-        sipAdvancedBtn.setIconGravity(MaterialButton.ICON_GRAVITY_TEXT_END);
+        deleteReveal = DeleteReveal.create(ctx, col, deleteBtn,
+                () -> PageStore.count(requireContext()) > 1);
+        return wrapInPageCard(ctx, deleteReveal.view());
+    }
 
-        sipBlock.container.addView(sipSpoilerContainer);
-
-        connect = button(sipBlock.container, "Connect", false, v -> doConnect());
-        disconnect = button(sipBlock.container, "Disconnect", true, v -> app.disconnect(page));
-        refersBtn = button(sipBlock.container, "Refers", true, v -> showRefersDialog());
-        status = body(sipBlock.container, dp(8));
-
-        sipBlock.container.addView(sipLog.panel, row(dp(8)));
-
-
-        // --- Block 2: Dialer & Audio Route ---
-        Block callBlock = createBlock(1);
-        LinearLayout dialerTitleRow = new LinearLayout(ctx);
-        dialerTitleRow.setOrientation(LinearLayout.HORIZONTAL);
-        dialerTitleRow.setGravity(Gravity.CENTER_VERTICAL);
-        callBlock.container.addView(dialerTitleRow, row(0));
-
-        TextView dialerTitle = new TextView(ctx);
-        dialerTitle.setText("Dialer");
-        dialerTitle.setTextAppearance(android.R.style.TextAppearance_Medium);
-        dialerTitleRow.addView(dialerTitle, new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-        muteBtn = new MaterialButton(ctx);
-        muteBtn.setText("");
-        muteBtn.setOnClickListener(v -> toggleMute());
-        muteBtn.setIconResource(R.drawable.ic_mic_off);
-        muteBtn.setIconGravity(MaterialButton.ICON_GRAVITY_TEXT_START);
-        muteBtn.setIconSize(dp(14));
-        muteBtn.setIconPadding(0);
-        muteBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
-        muteBtn.setPadding(dp(10), dp(6), dp(10), dp(6));
-        muteBtn.setMinimumWidth(0);
-        muteBtn.setMinimumHeight(0);
-        muteBtn.setShapeAppearanceModel(new ShapeAppearanceModel.Builder()
-                .setAllCornerSizes(ShapeAppearanceModel.PILL).build());
-        LinearLayout.LayoutParams muteLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        muteLp.rightMargin = dp(2);
-        dialerTitleRow.addView(muteBtn, muteLp);
-
-        spkBtn = new MaterialButton(ctx);
-        spkBtn.setText("");
-        spkBtn.setOnClickListener(v -> pickSpeaker(!prefs.getBoolean("speaker", false)));
-        spkBtn.setIconResource(R.drawable.ic_volume_up);
-        spkBtn.setIconGravity(MaterialButton.ICON_GRAVITY_TEXT_START);
-        spkBtn.setIconSize(dp(14));
-        spkBtn.setIconPadding(0);
-        spkBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
-        spkBtn.setPadding(dp(10), dp(6), dp(10), dp(6));
-        spkBtn.setMinimumWidth(0);
-        spkBtn.setMinimumHeight(0);
-        spkBtn.setShapeAppearanceModel(new ShapeAppearanceModel.Builder()
-                .setAllCornerSizes(ShapeAppearanceModel.PILL).build());
-        LinearLayout.LayoutParams spkLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        spkLp.leftMargin = dp(2);
-        dialerTitleRow.addView(spkBtn, spkLp);
-
-        LinearLayout dialRow = new LinearLayout(ctx);
-        dialRow.setOrientation(LinearLayout.HORIZONTAL);
-        dialRow.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout.LayoutParams drLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        drLp.topMargin = dp(8);
-        callBlock.container.addView(dialRow, drLp);
-
-        LinearLayout.LayoutParams numLp = new LinearLayout.LayoutParams(0, dp(72), 1f);
-        TextInputLayout numTil = new TextInputLayout(ctx);
-        numTil.setHintEnabled(false);
-        numTil.setBoxBackgroundMode(TextInputLayout.BOX_BACKGROUND_OUTLINE);
-        number = new TextInputEditText(numTil.getContext());
-        number.setHint("Number");
-        number.setInputType(InputType.TYPE_CLASS_PHONE);
-        number.setTextSize(TypedValue.COMPLEX_UNIT_SP, 24f);
-        number.setPadding(dp(10), dp(10), dp(10), dp(10));
-        number.setLongClickable(false);
-        number.addTextChangedListener(new TextWatcher() {
+    private View createSipCard(Context ctx) {
+        sipLog = new LogView(ctx, app.sipLog());
+        sip = SipSection.create(ctx, CARD_SIP, prefs.getString("server", ""), prefs.getString("login", ""),
+                prefs.getString("pass", ""), sipLog.toggle, sipLog.panel, new SipSection.Events() {
             @Override
-            public void beforeTextChanged(CharSequence s, int a, int b, int c) {
+            public void onConnect(String host, int port, String login, String password) {
+                app.connect(page, host, port, login, password);
             }
 
             @Override
-            public void onTextChanged(CharSequence s, int a, int b, int c) {
+            public void onDisconnect() {
+                app.disconnect(page);
             }
 
             @Override
-            public void afterTextChanged(Editable s) {
-                fitNumberText();
+            public void onRefers() {
+                showRefersDialog();
             }
         });
-        number.addOnLayoutChangeListener((v, l, t, r, bot, ol, ot, or, obot) -> {
-            if (r - l != or - ol) fitNumberText();
-        });
-	number.setOnTouchListener((v, ev) -> {
-            switch (ev.getActionMasked()) {
-                case MotionEvent.ACTION_DOWN:
-                    gestureHandler.postDelayed(clearNumberRunnable, 1000);
-                    break;
-                case MotionEvent.ACTION_UP:
-                case MotionEvent.ACTION_CANCEL:
-                    gestureHandler.removeCallbacks(clearNumberRunnable);
-                    break;
+        return sip.view();
+    }
+
+    /** Dialer and call history. */
+    private View createCallCard(Context ctx) {
+        LinearLayout callContent = new LinearLayout(ctx);
+        MaterialCardView callCard = card(callContent, CARD_CALL);
+        dialer = Dialer.create(ctx, new Dialer.Events() {
+            @Override
+            public void onCallClick() {
+                if (app.state() != App.IDLE) {
+                    app.hangup(page);
+                } else {
+                    doCall();
+                }
             }
-            return false;
-        });
-        numTil.addView(number, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        dialRow.addView(numTil, numLp);
 
-	call = button(dialRow, "", false, v -> {
-            if (app.state != App.IDLE) {
-                app.hangup(page);
-            } else {
-                doCall();
+            @Override
+            public void onMuteClick() {
+                toggleMute();
+            }
+
+            @Override
+            public void onSpeakerClick() {
+                pickSpeaker(!prefs.getBoolean("speaker", false));
             }
         });
-        call.setIconResource(R.drawable.ic_call);
-        call.setIconGravity(MaterialButton.ICON_GRAVITY_TEXT_START);
-        call.setIconSize(dp(32));
-        call.setIconPadding(0);
-        call.setTextSize(TypedValue.COMPLEX_UNIT_SP, 30f);
-        call.setTypeface(null, Typeface.BOLD);
-        call.setGravity(Gravity.CENTER);
-        call.setPadding(0, 0, 0, 0);
-        call.setBackgroundTintList(stateful(0xFF1976D2, 0x33808080));
-        call.setIconTint(stateful(0xFFFFFFFF, 0x99FFFFFF));
-        call.setShapeAppearanceModel(new ShapeAppearanceModel.Builder()
-                .setAllCornerSizes(ShapeAppearanceModel.PILL).build());
-        call.setMinimumWidth(0);
-        call.setMinimumHeight(0);
-        int callSize = dp(72);
-        LinearLayout.LayoutParams callLp = new LinearLayout.LayoutParams(callSize, callSize);
-        callLp.leftMargin = dp(8);
-        callLp.gravity = Gravity.CENTER_VERTICAL;
-        dialRow.removeView(call);
-        dialRow.addView(call, callLp);
-	callHistoryScroll = new NestedScrollView(ctx);
-        callHistoryScroll.setVerticalScrollBarEnabled(true);
-	callHistoryScroll.setFillViewport(true);
+        callContent.addView(dialer.view(), row(0));
 
-        callHistoryContainer = new LinearLayout(ctx);
-        callHistoryContainer.setOrientation(LinearLayout.VERTICAL);
-        int p = dp(8);
-        callHistoryContainer.setPadding(p, p, p, p);
+        callHistory = CallHistory.create(ctx, expandedSessions, new CallHistory.Events() {
+            @Override
+            public String logText() {
+                return app.callLog().text();
+            }
 
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(0x14808080);
-        bg.setStroke(dp(1), 0x33808080);
-        bg.setCornerRadius(dp(8));
-        callHistoryContainer.setBackground(bg);
+            @Override
+            public void onSaveToFile() {
+                logSaver.save("calls", app.callLog().text());
+            }
 
-        callHistoryScroll.addView(callHistoryContainer, new ViewGroup.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            @Override
+            public void onClearRequested() {
+                confirmClearCallHistory();
+            }
 
-        LinearLayout callHistoryFooter = new LinearLayout(ctx);
-        callHistoryFooter.setOrientation(LinearLayout.HORIZONTAL);
-        callHistoryFooter.setGravity(Gravity.CENTER_VERTICAL);
-        int fcp = dp(10);
-
-        TextView callHistUp = new TextView(ctx);
-        callHistUp.setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_expand_less, 0, 0, 0);
-        callHistUp.setContentDescription("Scroll to top");
-        callHistUp.setPadding(fcp, dp(2), fcp, dp(2));
-        callHistUp.setClickable(true);
-        callHistUp.setFocusable(true);
-        callHistUp.setOnClickListener(v -> callHistoryScrollToTop());
-        callHistoryFooter.addView(callHistUp);
-
-        TextView callHistDown = new TextView(ctx);
-        callHistDown.setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_expand_more, 0, 0, 0);
-        callHistDown.setContentDescription("Scroll to bottom");
-        callHistDown.setPadding(fcp, dp(2), fcp, dp(2));
-        callHistDown.setClickable(true);
-        callHistDown.setFocusable(true);
-        callHistDown.setOnClickListener(v -> callHistoryScrollToBottom());
-        callHistoryFooter.addView(callHistDown);
-
-        View footerSpacer = new View(ctx);
-        callHistoryFooter.addView(footerSpacer, new LinearLayout.LayoutParams(0, 0, 1f));
-        TextView saveHistoryBtn = new TextView(ctx);
-        saveHistoryBtn.setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_save, 0, 0, 0);
-        saveHistoryBtn.setContentDescription("Save call history");
-        saveHistoryBtn.setPadding(fcp, dp(2), fcp, dp(2));
-        saveHistoryBtn.setClickable(true);
-        saveHistoryBtn.setFocusable(true);
-        saveHistoryBtn.setOnClickListener(v -> {
-            new MaterialAlertDialogBuilder(ctx)
-                    .setTitle("Save call history")
-                    .setItems(new String[]{"Copy to clipboard", "Save to file"}, (d, which) -> {
-                        if (which == 0) {
-                            ClipboardManager cm = (ClipboardManager) ctx.getSystemService(Context.CLIPBOARD_SERVICE);
-                            if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("call log", app.callLog().text()));
-                        } else {
-                            saveLogText("calls", app.callLog().text());
-                        }
-                    })
-                    .setNegativeButton("Cancel", null)
-                    .show();
+            @Override
+            public void onNumberSelected(String selected) {
+                dialer.setNumber(selected);
+            }
         });
-        callHistoryFooter.addView(saveHistoryBtn);
-
-        TextView clearHistoryBtn = new TextView(ctx);
-        clearHistoryBtn.setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_delete, 0, 0, 0);
-        clearHistoryBtn.setContentDescription("Clear call history");
-        clearHistoryBtn.setPadding(fcp, dp(2), fcp, dp(2));
-        clearHistoryBtn.setClickable(true);
-        clearHistoryBtn.setFocusable(true);
-        clearHistoryBtn.setOnClickListener(v -> confirmClearCallHistory());
-        callHistoryFooter.addView(clearHistoryBtn);
-
-        callHistoryWrapper = new LinearLayout(ctx);
-        callHistoryWrapper.setOrientation(LinearLayout.VERTICAL);
-        callHistoryWrapper.addView(callHistoryScroll, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        callHistoryWrapper.addView(callHistoryFooter, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        LinearLayout callHistoryBand = new LinearLayout(ctx);
-        callHistoryBand.setOrientation(LinearLayout.HORIZONTAL);
-        callHistoryBand.addView(callHistoryWrapper, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         LinearLayout.LayoutParams chwLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         chwLp.topMargin = dp(8);
-        callBlock.container.addView(callHistoryBand, chwLp);
-        ViewGroup.LayoutParams chLp = callHistoryScroll.getLayoutParams();
-        chLp.height = dp(44);
-        callHistoryScroll.setLayoutParams(chLp);
+        callContent.addView(callHistory.view(), chwLp);
+        return callCard;
+    }
 
-        // --- Block 3: VPN Settings ---
-        Block vpnBlock = createBlock(2);
-        vpnLog = titleVpn(vpnBlock.container, "VPN settings (IKEv2)", 0, app.vpnLog());
-
-        vpnMainSpoilerContainer = new LinearLayout(ctx);
-        vpnMainSpoilerContainer.setOrientation(LinearLayout.VERTICAL);
-        vpnMainSpoilerContainer.setVisibility(View.GONE);
-
-        vpnServer = field(vpnMainSpoilerContainer, "VPN server", "host or IPv4", prefs.getString("vpnServer", ""),
-                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI, false);
-        vpnLogin = field(vpnMainSpoilerContainer, "VPN login", "e.g. user@example.org", prefs.getString("vpnLogin", ""),
-                InputType.TYPE_CLASS_TEXT, false);
-        vpnPass = field(vpnMainSpoilerContainer, "VPN password", null, prefs.getString("vpnPass", ""),
-                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD, true);
-
-        // Nested spoiler container inside VPN settings
-        vpnAdvancedSpoilerContainer = new LinearLayout(ctx);
-        vpnAdvancedSpoilerContainer.setOrientation(LinearLayout.VERTICAL);
-        vpnAdvancedSpoilerContainer.setVisibility(View.GONE);
-
-        vpnKey = field(vpnAdvancedSpoilerContainer, "VPN pre-shared key", "empty — login and password authentication", prefs.getString("vpnKey", ""),
-                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD, true);
-        vpnCa = field(vpnAdvancedSpoilerContainer, "VPN CA certificate (PEM)", "empty — system trust store", prefs.getString("vpnCa", ""),
-                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE, false);
-        vpnCa.setSingleLine(false);
-        vpnCa.setMaxLines(4);
-        vpnHealthcheck = field(vpnAdvancedSpoilerContainer, "Healthcheck address", "empty or 0 — VPN server itself", prefs.getString("vpnHealthcheck", ""),
-                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI, false);
-        vpnPingInterval = field(vpnAdvancedSpoilerContainer, "Ping interval (sec)", "empty or 0 — default 5 sec (5..9)", prefs.getString("vpnPingInterval", ""),
-                InputType.TYPE_CLASS_NUMBER, false);
-
-        vpnAppsBtn = button(vpnMainSpoilerContainer, "Apps using VPN", true, v -> pickApps());
-
-        vpnAdvancedBtn = button(vpnMainSpoilerContainer, "Advanced VPN settings", true, v -> {
-            boolean show = vpnAdvancedSpoilerContainer.getVisibility() == View.GONE;
-            vpnAdvancedSpoilerContainer.setVisibility(show ? View.VISIBLE : View.GONE);
-            vpnAdvancedBtn.setIconResource(show ? R.drawable.ic_expand_less : R.drawable.ic_expand_more);
-        });
-        vpnAdvancedBtn.setIconResource(R.drawable.ic_expand_more);
-        vpnAdvancedBtn.setIconGravity(MaterialButton.ICON_GRAVITY_TEXT_END);
-
-        vpnMainSpoilerContainer.addView(vpnAdvancedSpoilerContainer);
-
-        vpnMainBtn = button(vpnBlock.container, "VPN settings", true, v -> {
-            boolean show = vpnMainSpoilerContainer.getVisibility() == View.GONE;
-            vpnMainSpoilerContainer.setVisibility(show ? View.VISIBLE : View.GONE);
-            vpnMainBtn.setIconResource(show ? R.drawable.ic_expand_less : R.drawable.ic_expand_more);
-        });
-        vpnMainBtn.setIconResource(R.drawable.ic_expand_more);
-        vpnMainBtn.setIconGravity(MaterialButton.ICON_GRAVITY_TEXT_END);
-
-        vpnBlock.container.addView(vpnMainSpoilerContainer);
-
-        vpnConnect = button(vpnBlock.container, "VPN connect", false, v -> doVpnConnect());
-        vpnDisconnect = button(vpnBlock.container, "VPN disconnect", true, v -> app.vpnDisconnect(page));
-        vpnStatus = body(vpnBlock.container, dp(8));
-
-        vpnBlock.container.addView(vpnLog.panel, row(dp(8)));
-
-        setupCardDragAndDrop(sipBlock.card, 0, col);
-        setupCardDragAndDrop(callBlock.card, 1, col);
-        setupCardDragAndDrop(vpnBlock.card, 2, col);
-
-        // Adds cards to layout container according to saved card order
-        String savedOrder = prefs.getString("blockOrder", "0,1,2");
-        String[] orderArr = savedOrder.split(",");
-        for (String idStr : orderArr) {
-            try {
-                int id = Integer.parseInt(idStr.trim());
-                MaterialCardView targetCard = getCardByTag(id, sipBlock, callBlock, vpnBlock);
-                if (targetCard != null && targetCard.getParent() == null) {
-                    LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                    lp.bottomMargin = dp(16);
-                    col.addView(targetCard, lp);
-                }
-            } catch (NumberFormatException ignored) {
-            }
+    private View createVpnCard(Context ctx) {
+        String[] keys = vpnKeys();
+        String[] vpnValues = new String[VpnSection.FIELD_COUNT];
+        for (int i = 0; i < vpnValues.length; i++) {
+            vpnValues[i] = prefs.getString(keys[i], "");
         }
-        for (Block blk : new Block[]{sipBlock, callBlock, vpnBlock}) {
-            if (blk.card.getParent() == null) {
-                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                lp.bottomMargin = dp(16);
-                col.addView(blk.card, lp);
+        vpnLog = new LogView(ctx, app.vpnLog());
+        vpn = VpnSection.create(ctx, CARD_VPN, vpnValues, vpnLog.toggle, vpnLog.panel, new VpnSection.Events() {
+            @Override
+            public void onConnect() {
+                doVpnConnect();
             }
-        }
 
-        // Version string below all blocks. Long press 2s triggers update channel dialog.
-        FrameLayout verRow = new FrameLayout(ctx);
-        versionLabel = new TextView(ctx);
-        versionLabel.setText("v" + appVersion());
-        versionLabel.setTextAppearance(android.R.style.TextAppearance_Small);
-        versionLabel.setGravity(Gravity.CENTER);
-        versionLabel.setMinHeight(dp(32));
-        int vp = dp(8);
-        versionLabel.setPadding(vp, vp, vp, vp);
-        versionLabel.setOnTouchListener((v, ev) -> {
-            switch (ev.getActionMasked()) {
-                case MotionEvent.ACTION_DOWN:
-                    gestureHandler.postDelayed(channelDialogRunnable, 1000);
-                    return true;
-                case MotionEvent.ACTION_MOVE:
-                    if (Math.abs(ev.getY() - v.getHeight() / 2f) > dp(20)) {
-                        gestureHandler.removeCallbacks(channelDialogRunnable);
-                    }
-                    return true;
-                case MotionEvent.ACTION_UP:
-                case MotionEvent.ACTION_CANCEL:
-                    gestureHandler.removeCallbacks(channelDialogRunnable);
-                    return true;
+            @Override
+            public void onDisconnect() {
+                app.vpnDisconnect(page);
             }
-            return false;
+
+            @Override
+            public void onPickApps() {
+                pickApps();
+            }
         });
-        FrameLayout.LayoutParams vlp = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        vlp.gravity = Gravity.CENTER;
-        verRow.addView(versionLabel, vlp);
+        return vpn.view();
+    }
 
+    private void addFooter(Context ctx, LinearLayout col) {
         updateLog = new LogView(ctx, app.updateLog());
-        LinearLayout logGroup = new LinearLayout(ctx);
-        logGroup.setOrientation(LinearLayout.HORIZONTAL);
-        logGroup.setGravity(Gravity.CENTER_VERTICAL);
-        TextView logLabel = new TextView(ctx);
-        logLabel.setText("Log");
-        logLabel.setTextAppearance(android.R.style.TextAppearance_Small);
-        logLabel.setPadding(dp(6), 0, dp(6), 0);
-        logGroup.addView(logLabel);
-        logGroup.addView(updateLog.toggle);
-        FrameLayout.LayoutParams llp = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        llp.gravity = Gravity.END | Gravity.CENTER_VERTICAL;
-        verRow.addView(logGroup, llp);
+        footer = UpdateFooter.create(ctx, updateLog.toggle, updateLog.panel, new UpdateFooter.Events() {
+            @Override
+            public boolean isPrerelease() {
+                return "prerelease".equals(app.update().channel());
+            }
 
-        col.addView(verRow, row(dp(8)));
+            @Override
+            public void onChannelSelected(boolean prerelease) {
+                app.update().setChannel(prerelease ? "prerelease" : "stable");
+            }
 
-        col.addView(updateLog.panel, row(dp(8)));
+            @Override
+            public void onCheckRequested() {
+                app.update().check(checkListener);
+            }
+        });
+        col.addView(footer.view(), row(dp(8)));
+    }
 
-        // Delete Page button
-        deleteBtn = button(col, "Delete Page", true, v -> confirmDeletePage());
+    private MaterialButton addDeleteButton(LinearLayout col) {
+        MaterialButton deleteBtn = button(col, "Delete Page", v -> confirmDeletePage());
         deleteBtn.setIconResource(R.drawable.ic_delete);
         deleteBtn.setIconGravity(MaterialButton.ICON_GRAVITY_TEXT_START);
         deleteBtn.setContentDescription("Delete page");
@@ -668,64 +279,13 @@ public final class SettingsFragment extends Fragment {
         deleteBtn.setBackgroundColor(0xFFD32F2F);
         deleteBtn.setTextColor(0xFFFFFFFF);
         deleteBtn.setVisibility(View.GONE);
+        return deleteBtn;
+    }
 
-        // Auto-saves input field values immediately to sync profiles
-        save(server, "server");
-        save(login, "login");
-        save(pass, "pass");
-        save(vpnServer, "vpnServer");
-        save(vpnLogin, "vpnLogin");
-        save(vpnPass, "vpnPass");
-        save(vpnKey, "vpnKey");
-        save(vpnCa, "vpnCa");
-        save(vpnHealthcheck, "vpnHealthcheck");
-        save(vpnPingInterval, "vpnPingInterval");
-
-        NestedScrollView scroll = new NestedScrollView(ctx) {
-            @Override
-            public boolean dispatchTouchEvent(MotionEvent event) {
-                if (PageStore.count(requireContext()) > 1) {
-                    switch (event.getAction()) {
-                        case MotionEvent.ACTION_DOWN:
-                            touchDownY = event.getRawY();
-                            cancelHoldTimer();
-                            break;
-                        case MotionEvent.ACTION_MOVE:
-                            boolean isAtBottom = !canScrollVertically(1);
-                            float dy = touchDownY - event.getRawY();
-                            if (isAtBottom && dy > dp(10)) {
-                                if (revealDeleteRunnable == null && deleteBtn != null && deleteBtn.getVisibility() == View.GONE) {
-                                    revealDeleteRunnable = () -> {
-                                        if (deleteBtn != null && PageStore.count(requireContext()) > 1) {
-                                            deleteBtn.setVisibility(View.VISIBLE);
-                                            post(() -> {
-                                                smoothScrollTo(0, col.getBottom());
-                                                deleteBtn.requestFocus();
-                                            });
-                                        }
-                                    };
-                                    gestureHandler.postDelayed(revealDeleteRunnable, 1000); // 1 second threshold
-                                }
-                            } else {
-                                cancelHoldTimer();
-                            }
-                            break;
-                        case MotionEvent.ACTION_UP:
-                        case MotionEvent.ACTION_CANCEL:
-                            cancelHoldTimer();
-                            break;
-                    }
-                }
-                return super.dispatchTouchEvent(event);
-            }
-        };
-        scroll.setFillViewport(true);
-        scroll.addView(col, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        // Page card container with surrounding margins showing main activity background
+    /** Page card container with surrounding margins showing main activity background. */
+    private View wrapInPageCard(Context ctx, View content) {
         MaterialCardView card = new MaterialCardView(ctx);
-        card.addView(scroll, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+        card.addView(content, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT));
         FrameLayout root = new FrameLayout(ctx);
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
@@ -736,57 +296,83 @@ public final class SettingsFragment extends Fragment {
         return root;
     }
 
+    /** Preference keys of the VPN fields, indexed by the {@link VpnSection} field constants. */
+    private static String[] vpnKeys() {
+        String[] keys = new String[VpnSection.FIELD_COUNT];
+        keys[VpnSection.SERVER] = "vpnServer";
+        keys[VpnSection.LOGIN] = "vpnLogin";
+        keys[VpnSection.PASSWORD] = "vpnPass";
+        keys[VpnSection.KEY] = "vpnKey";
+        keys[VpnSection.CA] = "vpnCa";
+        keys[VpnSection.HEALTHCHECK] = "vpnHealthcheck";
+        keys[VpnSection.PING_INTERVAL] = "vpnPingInterval";
+        return keys;
+    }
+
+    private interface FieldAction {
+        void apply(TextInputEditText field, String key);
+    }
+
+    /** Applies the action to every input field and its preference key. */
+    private void forEachField(FieldAction action) {
+        action.apply(sip.serverField(), "server");
+        action.apply(sip.loginField(), "login");
+        action.apply(sip.passwordField(), "pass");
+        String[] keys = vpnKeys();
+        for (int i = 0; i < keys.length; i++) {
+            action.apply(vpn.field(i), keys[i]);
+        }
+    }
+
     @Override
     public void onDestroyView() {
-        cancelHoldTimer();
+        if (deleteReveal != null) {
+            deleteReveal.release();     // cancel the pending gesture before the view goes away
+            deleteReveal = null;
+        }
         super.onDestroyView();
-        server = login = pass = number = vpnServer = vpnLogin = vpnPass = vpnKey = vpnCa = vpnHealthcheck = vpnPingInterval = null;
-        status = vpnStatus = null;
-        connect = disconnect = refersBtn = call = spkBtn = muteBtn = vpnConnect = vpnDisconnect = vpnAppsBtn = vpnMainBtn = vpnAdvancedBtn = sipAdvancedBtn = deleteBtn = null;
-        vpnMainSpoilerContainer = vpnAdvancedSpoilerContainer = sipSpoilerContainer = null;
-        versionLabel = null;
+        sipLog = null;
+        vpnLog = null;
         updateLog = null;
-        gestureHandler.removeCallbacks(clearNumberRunnable);
-	gestureHandler.removeCallbacks(channelDialogRunnable);
+        callHistory = null;
+        sip = null;
+        vpn = null;
+        if (dialer != null) {
+            dialer.release();
+            dialer = null;
+        }
+        if (footer != null) {
+            footer.release();
+            footer = null;
+        }
     }
 
     @Override
     public void onResume() {
         super.onResume();
-        load(server, "server");
-        load(login, "login");
-        load(pass, "pass");
-        load(vpnServer, "vpnServer");
-        load(vpnLogin, "vpnLogin");
-        load(vpnPass, "vpnPass");
-        load(vpnKey, "vpnKey");
-        load(vpnCa, "vpnCa");
-        load(vpnHealthcheck, "vpnHealthcheck");
-        load(vpnPingInterval, "vpnPingInterval");
+        forEachField(fields::load);
         if (vpnLog != null) {
             vpnLog.onClear = () -> app.vpnLog().clear();
-            vpnLog.onSave = () -> saveLogText("vpn", app.vpnLog().text());
+            vpnLog.onSave = () -> logSaver.save("vpn", app.vpnLog().text());
             vpnLog.setActive(vpnLog.toggle.isChecked());
         }
         if (app != null) {
-            updateCallHistory(app.callLog().text());
+            callLogUpdate.run();
             app.callLog().setListener(callLogUpdate);
         }
         if (sipLog != null) {
             sipLog.onClear = () -> app.sipLog().clear();
-            sipLog.onSave = () -> saveLogText("sip", app.sipLog().text());
+            sipLog.onSave = () -> logSaver.save("sip", app.sipLog().text());
             sipLog.setActive(sipLog.toggle.isChecked());
         }
         if (updateLog != null) {
             updateLog.onClear = () -> app.updateLog().clear();
-            updateLog.onSave = () -> saveLogText("update", app.updateLog().text());
+            updateLog.onSave = () -> logSaver.save("update", app.updateLog().text());
             updateLog.setActive(updateLog.toggle.isChecked());
         }
         app.onChange = renderer;     // visible settings page subscribes to App state changes
         render();
     }
-
-    // ---------- Actions ----------
 
     @Override
     public void onPause() {
@@ -798,60 +384,15 @@ public final class SettingsFragment extends Fragment {
         super.onPause();
     }
 
-    /**
-     * Returns app versionName for display below blocks.
-     */
-    private String appVersion() {
-        try {
-            return requireContext().getPackageManager()
-                    .getPackageInfo(requireContext().getPackageName(), 0).versionName;
-        } catch (Exception e) {
-            return "?";
-        }
-    }
-
-    /**
-     * Dialog for update channels. Single-choice Stable / Pre-release.
-     */
-    private void showChannelDialog() {
-        String[] names = {"Stable", "Pre-release"};
-        int checked = "prerelease".equals(app.update().channel()) ? 1 : 0;
-        new MaterialAlertDialogBuilder(requireContext())
-                .setTitle("Update channel")
-                .setSingleChoiceItems(names, checked, (d, which) ->
-                        app.update().setChannel(which == 1 ? "prerelease" : "stable"))
-                .setPositiveButton("Check", (d, w) -> app.update().check(checkListener))
-                .setNegativeButton("Cancel", null)
-                .show();
-    }
-
-    private void doConnect() {
-        String s = text(server).trim();
-        int port = 5060;
-        int c = s.lastIndexOf(':');
-        if (c > 0) {
-            try {
-                port = Integer.parseInt(s.substring(c + 1));
-                s = s.substring(0, c);
-            } catch (NumberFormatException e) {
-                status.setText("Invalid port");
-                return;
-            }
-        }
-        if (s.isEmpty() || text(login).trim().isEmpty()) {
-            status.setText("Specify server and login");
-            return;
-        }
-        app.connect(page, s, port, text(login).trim(), text(pass));
-    }
+    // ---------- Actions ----------
 
     private void doCall() {
-        String n = text(number).trim();
+        String n = dialer.number().trim();
         if (n.isEmpty()) return;
         if (requireContext().checkSelfPermission(Manifest.permission.RECORD_AUDIO)
                 != PackageManager.PERMISSION_GRANTED) {
             micPermission.launch(Manifest.permission.RECORD_AUDIO);
-            status.setText("Microphone permission required");
+            sip.setStatus("Microphone permission required");
             return;
         }
         app.setSpeaker(prefs.getBoolean("speaker", false));   // audio route selected for page
@@ -862,7 +403,7 @@ public final class SettingsFragment extends Fragment {
     private void toggleMute() {
         boolean muted = !prefs.getBoolean("muted", false);
         prefs.edit().putBoolean("muted", muted).apply();
-        if (!(app.busy() && app.lastPage != page)) app.setMute(muted);
+        if (app.allowed(page)) app.setMute(muted);
         render();
     }
 
@@ -873,8 +414,10 @@ public final class SettingsFragment extends Fragment {
         @Override
         public void onChecked(Update.Result r) {
             if (r == null || r.hasUpdate) return;   // update bar handling delegated to MainActivity
+            Context ctx = getContext();
+            if (ctx == null) return;                // the check finished after the fragment was detached
             if (r.noStable) {
-                MainActivity.showCustomConfirmDialog(requireContext(),
+                MainActivity.showCustomConfirmDialog(ctx,
                         "No stable versions yet",
                         "Check pre-releases?",
                         () -> {
@@ -884,18 +427,18 @@ public final class SettingsFragment extends Fragment {
                         null);
                 return;
             }
-            Toast.makeText(requireContext(), "You have the latest version", Toast.LENGTH_SHORT).show();
+            Toast.makeText(ctx, "You have the latest version", Toast.LENGTH_SHORT).show();
         }
         // onError handled by MainActivity Toast notification
     };
 
     private void doVpnConnect() {
-        String h = text(vpnServer).trim();
-        String id = text(vpnLogin).trim();
-        String pw = text(vpnPass);
-        String key = text(vpnKey);
+        String h = vpnText(VpnSection.SERVER).trim();
+        String id = vpnText(VpnSection.LOGIN).trim();
+        String pw = vpnText(VpnSection.PASSWORD);
+        String key = vpnText(VpnSection.KEY);
         if (h.isEmpty() || id.isEmpty() || (pw.isEmpty() && key.isEmpty())) {
-            vpnStatus.setText("VPN: fill in server, login and password (or a pre-shared key)");
+            vpn.setStatus("VPN: fill in server, login and password (or a pre-shared key)");
             return;
         }
         if (!app.allowed(page)) return;
@@ -907,102 +450,55 @@ public final class SettingsFragment extends Fragment {
      * Callback invoked when system VPN consent result is returned.
      */
     void onVpnConsent(boolean granted) {
-        if (granted) vpnStart();
-        else app.vpnDenied(page);
+        if (!granted) app.vpnDenied(page);
+        else if (vpn != null) vpnStart();   // vpnStart reads the input fields
     }
 
     private void vpnStart() {
-        save(vpnHealthcheck, "vpnHealthcheck");
-        save(vpnPingInterval, "vpnPingInterval");
-        String hc = text(vpnHealthcheck).trim();
-        String pingIntStr = text(vpnPingInterval).trim();
-        int pingSec = 5;
-        if (!pingIntStr.isEmpty()) {
-            try {
-                int parsed = Integer.parseInt(pingIntStr);
-                if (parsed >= 5 && parsed <= 9) {
-                    pingSec = parsed;
-                } else if (parsed != 0) {
-                    vpnStatus.setText("VPN: ping interval must be between 5 and 9 sec (or 0 for default 5 sec)");
-                    return;
-                }
-            } catch (NumberFormatException e) {
-                vpnStatus.setText("VPN: invalid ping interval number");
-                return;
-            }
+        int pingSec = VpnOptions.pingSeconds(vpnText(VpnSection.PING_INTERVAL).trim());
+        if (pingSec == VpnOptions.PING_OUT_OF_RANGE) {
+            vpn.setStatus("VPN: ping interval must be between 5 and 9 sec (or 0 for default 5 sec)");
+            return;
         }
-
-        if (hc.isEmpty() || hc.equals("0")) {
-            hc = text(vpnServer).trim();
-        }
-
-        if (isIpv4(hc)) {
-            app.vpnConnect(page, text(vpnServer).trim(), text(vpnLogin).trim(), text(vpnPass), text(vpnKey),
-                    text(vpnCa), prefs.getString("vpnApps", ""), hc, pingSec);
+        if (pingSec == VpnOptions.PING_NOT_A_NUMBER) {
+            vpn.setStatus("VPN: invalid ping interval number");
             return;
         }
 
-        final String domain = hc;
-        final int finalPingSec = pingSec;
-        vpnStatus.setText("VPN: resolving healthcheck IP...");
-        new Thread(() -> {
-            String resolvedIp = null;
-            try {
-                InetAddress[] addrs = InetAddress.getAllByName(domain);
-                for (InetAddress a : addrs) {
-                    if (a instanceof Inet4Address) {
-                        resolvedIp = a.getHostAddress();
-                        break;
-                    }
-                }
-            } catch (Exception ignored) {
+        // Capture everything now: the view may be gone by the time the host name is resolved.
+        String server = vpnText(VpnSection.SERVER).trim();
+        String login = vpnText(VpnSection.LOGIN).trim();
+        String password = vpnText(VpnSection.PASSWORD);
+        String key = vpnText(VpnSection.KEY);
+        String ca = vpnText(VpnSection.CA);
+        String apps = prefs.getString("vpnApps", "");
+        String host = VpnOptions.healthcheckHost(vpnText(VpnSection.HEALTHCHECK).trim(), server);
+        HostResolver.Callback connect = ip ->
+                app.vpnConnect(page, server, login, password, key, ca, apps, ip, pingSec);
+        if (VpnOptions.isIpv4(host)) {
+            connect.onResolved(host);
+            return;
+        }
+
+        vpn.setStatus("VPN: resolving healthcheck IP...");
+        HostResolver.resolveIpv4(host, ip -> {
+            if (getActivity() == null) return;
+            if (ip == null) {
+                app.vpnError(page, "VPN: failed to resolve healthcheck IP (" + host + ")");
+                return;
             }
-            final String finalIp = resolvedIp;
-            if (getActivity() != null) {
-                getActivity().runOnUiThread(() -> {
-                    if (finalIp == null) {
-                        app.vpnError(page, "VPN: failed to resolve healthcheck IP (" + domain + ")");
-                        return;
-                    }
-                    app.vpnConnect(page, text(vpnServer).trim(), text(vpnLogin).trim(), text(vpnPass), text(vpnKey),
-                            text(vpnCa), prefs.getString("vpnApps", ""), finalIp, finalPingSec);
-                });
-            }
-        }).start();
+            connect.onResolved(ip);
+        });
     }
 
     /**
      * Shows dialog for selecting split tunneling app package list.
      */
     private void pickApps() {
-        PackageManager pm = requireContext().getPackageManager();
-        Intent main = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
-        List<String> pkgs = new ArrayList<>(), names = new ArrayList<>();
-        List<ResolveInfo> all = pm.queryIntentActivities(main, 0);
-        all.sort((a, b) -> a.loadLabel(pm).toString().compareToIgnoreCase(b.loadLabel(pm).toString()));
-        String self = requireContext().getPackageName();
-        for (ResolveInfo r : all) {
-            String p = r.activityInfo.packageName;
-            if (p.equals(self) || pkgs.contains(p)) continue;
-            pkgs.add(p);
-            names.add(r.loadLabel(pm) + "\n" + p);
-        }
-        Set<String> chosen = new HashSet<>();
-        Collections.addAll(chosen, prefs.getString("vpnApps", "").split("\\s+"));
-        boolean[] on = new boolean[pkgs.size()];
-        for (int i = 0; i < on.length; i++) on[i] = chosen.contains(pkgs.get(i));
-        new MaterialAlertDialogBuilder(requireContext())
-                .setTitle("Apps that use the VPN")
-                .setMultiChoiceItems(names.toArray(new String[0]), on, (d, i, c) -> on[i] = c)
-                .setPositiveButton("OK", (d, w) -> {
-                    StringBuilder sb = new StringBuilder();
-                    for (int i = 0; i < on.length; i++)
-                        if (on[i]) sb.append(pkgs.get(i)).append('\n');
-                    prefs.edit().putString("vpnApps", sb.toString().trim()).apply();
-                    render();
-                })
-                .setNegativeButton("Cancel", null)
-                .show();
+        AppPicker.show(requireContext(), prefs.getString("vpnApps", ""), packages -> {
+            prefs.edit().putString("vpnApps", packages).apply();
+            render();
+        });
     }
 
     /**
@@ -1010,7 +506,7 @@ public final class SettingsFragment extends Fragment {
      */
     private void pickSpeaker(boolean speaker) {
         prefs.edit().putBoolean("speaker", speaker).apply();
-        if (!(app.busy() && app.lastPage != page)) app.setSpeaker(speaker);
+        if (app.allowed(page)) app.setSpeaker(speaker);
         render();
     }
 
@@ -1019,176 +515,46 @@ public final class SettingsFragment extends Fragment {
      */
     private void showRefersDialog() {
         final Context ctx = requireContext();
-        final LinearLayout box = new LinearLayout(ctx);
-        box.setOrientation(LinearLayout.VERTICAL);
-        int pad = dp(16);
-        box.setPadding(pad, pad, pad, 0);
-
-        final NestedScrollView scroll = new NestedScrollView(ctx);
-        scroll.addView(box, new ViewGroup.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        final List<PageStore.Refer> working = PageStore.refers(ctx, page);
-        final AlertDialog[] holder = new AlertDialog[1];
-        final Runnable[] rebuild = new Runnable[1];
-
-        rebuild[0] = () -> {
-            if (working.isEmpty()) working.add(new PageStore.Refer("", ""));
-            box.removeAllViews();
-            for (int i = 0; i < working.size(); i++) {
-                final int idx = i;
-                LinearLayout row = new LinearLayout(ctx);
-                row.setOrientation(LinearLayout.HORIZONTAL);
-                row.setGravity(Gravity.CENTER_VERTICAL);
-
-                EditText login = new EditText(ctx);
-                login.setHint("Login");
-                login.setInputType(InputType.TYPE_CLASS_TEXT);
-                login.setText(working.get(i).login);
-                login.setLayoutParams(new LinearLayout.LayoutParams(0,
-                        ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-                login.addTextChangedListener(new TextWatcher() {
-                    @Override
-                    public void beforeTextChanged(CharSequence s, int a, int b, int c) {
-                    }
-
-                    @Override
-                    public void onTextChanged(CharSequence s, int a, int b, int c) {
-                    }
-
-                    @Override
-                    public void afterTextChanged(Editable s) {
-                        PageStore.Refer old = working.get(idx);
-                        working.set(idx, new PageStore.Refer(s.toString(), old.name));
-                        PageStore.setRefers(ctx, page, working);
-                    }
-                });
-                row.addView(login);
-
-                EditText name = new EditText(ctx);
-                name.setHint("Name");
-                name.setInputType(InputType.TYPE_CLASS_TEXT);
-                name.setText(working.get(i).name);
-                name.setLayoutParams(new LinearLayout.LayoutParams(0,
-                        ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-                name.addTextChangedListener(new TextWatcher() {
-                    @Override
-                    public void beforeTextChanged(CharSequence s, int a, int b, int c) {
-                    }
-
-                    @Override
-                    public void onTextChanged(CharSequence s, int a, int b, int c) {
-                    }
-
-                    @Override
-                    public void afterTextChanged(Editable s) {
-                        PageStore.Refer old = working.get(idx);
-                        working.set(idx, new PageStore.Refer(old.login, s.toString()));
-                        PageStore.setRefers(ctx, page, working);
-                    }
-                });
-                row.addView(name);
-
-                TextView use = new TextView(ctx);
-                use.setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_transfer, 0, 0, 0);
-                use.setContentDescription("Transfer call");
-                use.setIncludeFontPadding(false);
-                use.setGravity(Gravity.CENTER);
-                use.setPadding(dp(8), dp(8), dp(8), dp(8));
-                use.setClickable(true);
-                use.setFocusable(true);
-                TypedValue outValue = new TypedValue();
-                ctx.getTheme().resolveAttribute(android.R.attr.selectableItemBackgroundBorderless, outValue, true);
-                use.setBackgroundResource(outValue.resourceId);
-                use.setOnClickListener(v -> {
-                    if (app.state != App.TALK || app.lastPage != page) {
-                        Toast.makeText(ctx, "No active call", Toast.LENGTH_SHORT).show();
-                        return;
-                    }
-                    String loginStr = working.get(idx).login;
-                    final AlertDialog parent = holder[0];
-                    MainActivity.showCustomConfirmDialog(ctx,
-                            "Transfer call",
-                            "Transfer to " + loginStr + "?",
-                            () -> {
-                                app.transfer(page, loginStr);
-                                if (parent != null) parent.dismiss();
-                            },
-                            null);
-                });
-                LinearLayout.LayoutParams useLp = new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.WRAP_CONTENT,
-                        ViewGroup.LayoutParams.WRAP_CONTENT);
-                useLp.gravity = Gravity.CENTER_VERTICAL;
-                use.setLayoutParams(useLp);
-                row.addView(use);
-
-                TextView del = new TextView(ctx);
-                del.setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_close, 0, 0, 0);
-                del.setContentDescription("Delete refer");
-                del.setIncludeFontPadding(false);
-                del.setGravity(Gravity.CENTER);
-                del.setPadding(dp(8), dp(8), dp(8), dp(8));
-                del.setClickable(true);
-                del.setFocusable(true);
-                TypedValue outValueDel = new TypedValue();
-                ctx.getTheme().resolveAttribute(android.R.attr.selectableItemBackgroundBorderless, outValueDel, true);
-                del.setBackgroundResource(outValueDel.resourceId);
-                del.setOnClickListener(v -> {
-                    working.remove(idx);
-                    PageStore.setRefers(ctx, page, working);
-                    rebuild[0].run();
-                });
-                LinearLayout.LayoutParams delLp = new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.WRAP_CONTENT,
-                        ViewGroup.LayoutParams.WRAP_CONTENT);
-                delLp.gravity = Gravity.CENTER_VERTICAL;
-                delLp.leftMargin = dp(6);
-                del.setLayoutParams(delLp);
-                row.addView(del);
-
-                box.addView(row);
+        ReferDialog.create(ctx, new ReferDialog.Events() {
+            @Override
+            public String[][] load() {
+                List<PageStore.Refer> saved = PageStore.refers(ctx, page);
+                String[][] result = new String[saved.size()][];
+                for (int i = 0; i < result.length; i++) {
+                    result[i] = new String[]{saved.get(i).login, saved.get(i).name};
+                }
+                return result;
             }
-        };
 
-        LinearLayout titleRow = new LinearLayout(ctx);
-        titleRow.setOrientation(LinearLayout.HORIZONTAL);
-        titleRow.setGravity(Gravity.CENTER_VERTICAL);
-        int tp = dp(16);
-        titleRow.setPadding(tp, tp, tp, 0);
-
-        TextView titleText = new TextView(ctx);
-        titleText.setText("Refers");
-        titleText.setTextAppearance(android.R.style.TextAppearance_Large);
-        titleRow.addView(titleText, new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-        MaterialButton addBtn = new MaterialButton(ctx);
-        addBtn.setText("Add");
-        addBtn.setOnClickListener(v -> {
-            PageStore.Refer last = working.isEmpty() ? null : working.get(working.size() - 1);
-            if (last != null && last.login.isEmpty() && last.name.isEmpty()) return;
-            working.add(new PageStore.Refer("", ""));
-            PageStore.setRefers(ctx, page, working);
-            rebuild[0].run();
-        });
-        titleRow.addView(addBtn);
-
-        AlertDialog d = new MaterialAlertDialogBuilder(ctx)
-                .setCustomTitle(titleRow)
-                .setView(scroll)
-                .setPositiveButton("OK", null)
-                .create();
-        holder[0] = d;
-        d.setOnShowListener(x -> {
-            Window w = d.getWindow();
-            if (w != null) {
-                w.clearFlags(WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM);
-                w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+            @Override
+            public void save(String[][] refers) {
+                List<PageStore.Refer> converted = new ArrayList<>();
+                for (String[] r : refers) {
+                    converted.add(new PageStore.Refer(r[0], r[1]));
+                }
+                PageStore.setRefers(ctx, page, converted);
             }
-        });
-        rebuild[0].run();
-        d.show();
+
+            @Override
+            public void onTransferRequested(String login, Runnable closeDialog) {
+                confirmTransfer(ctx, login, closeDialog);
+            }
+        }).show();
+    }
+
+    private void confirmTransfer(Context ctx, String login, Runnable closeDialog) {
+        if (app.state() != App.TALK || app.lastPage() != page) {
+            Toast.makeText(ctx, "No active call", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        MainActivity.showCustomConfirmDialog(ctx,
+                "Transfer call",
+                "Transfer to " + login + "?",
+                () -> {
+                    app.transfer(page, login);
+                    closeDialog.run();
+                },
+                null);
     }
 
     private void confirmClearCallHistory() {
@@ -1197,211 +563,53 @@ public final class SettingsFragment extends Fragment {
                 "Delete all call records?",
                 () -> {
                     app.callLog().clear();
-                    updateCallHistory("");
+                    if (callHistory != null) callHistory.show("");
                 },
                 null);
     }
 
     private void render() {
-        if (getView() == null || status == null) return;
+        if (getView() == null || sip == null) return;
         // Connection owned by single active page; other pages cannot view or control another session.
-        boolean mine = app.lastPage == page;
+        boolean mine = app.lastPage() == page;
         boolean other = app.busy() && !mine;
-        boolean idle = !mine || app.state == App.IDLE;
-        boolean inCall = app.state != App.IDLE;
-        boolean reg = mine && app.registered, conn = mine && app.connecting;
-        boolean vUp = mine && app.vpnUp, vConn = mine && app.vpnConnecting;
+        boolean idle = !mine || app.state() == App.IDLE;
+        renderCall(mine, other, idle);
+        renderVpn(mine, other, idle);
+    }
 
-        boolean sipFieldsEnabled = !other && !inCall && !reg && !conn;
-        setFieldEnabled(server, sipFieldsEnabled);
-        setFieldEnabled(login, sipFieldsEnabled);
-        setFieldEnabled(pass, sipFieldsEnabled);
+    private void renderCall(boolean mine, boolean other, boolean idle) {
+        boolean inCall = app.state() != App.IDLE;
+        boolean reg = mine && app.registered(), conn = mine && app.connecting();
+        sip.render(!other && !inCall && !reg && !conn, !other && idle && !reg && !conn, reg || conn,
+                mine ? app.status() : other ? busyText() : "Disconnected");
+        dialer.render(!other && !inCall, !other && (inCall || reg), inCall,
+                !other, prefs.getBoolean("muted", false), prefs.getBoolean("speaker", false));
+    }
 
-        setFieldEnabled(number, !other && !inCall);
-
-        boolean vpnFieldsEnabled = !other && !vUp && !vConn;
-        setFieldEnabled(vpnServer, vpnFieldsEnabled);
-        setFieldEnabled(vpnLogin, vpnFieldsEnabled);
-        setFieldEnabled(vpnPass, vpnFieldsEnabled);
-        setFieldEnabled(vpnKey, vpnFieldsEnabled);
-        setFieldEnabled(vpnCa, vpnFieldsEnabled);
-        setFieldEnabled(vpnHealthcheck, vpnFieldsEnabled);
-        setFieldEnabled(vpnPingInterval, vpnFieldsEnabled);
-
-        String busy = "Busy: session in use by page " + (app.lastPage + 1);
-        status.setText(mine ? app.status : other ? busy : "Disconnected");
-        vpnStatus.setText(mine ? app.vpnStatus : other ? busy : "VPN: disconnected");
-        call.setEnabled(!other && (inCall || reg));
-
-        if (inCall) {
-            call.setIconResource(R.drawable.ic_call_end);
-            call.setBackgroundTintList(stateful(0xB3D32F2F, 0x33808080));
-            call.setStrokeColor(stateful(0xB3D32F2F, 0x33808080));
-            call.setStrokeWidth(dp(1));
-            call.setIconTint(stateful(0xFFFFFFFF, 0x99FFFFFF));
-        } else {
-            call.setIconResource(R.drawable.ic_call);
-            call.setBackgroundTintList(stateful(0xFF1976D2, 0x33808080));
-            call.setStrokeWidth(0);
-            call.setIconTint(stateful(0xFFFFFFFF, 0x99FFFFFF));
-        }
-
-        muteBtn.setEnabled(!other);
-        boolean muted = prefs.getBoolean("muted", false);
-        applyToggleLook(muteBtn, muted, muted ? R.drawable.ic_mic_off : R.drawable.ic_mic);
-
-        spkBtn.setEnabled(!other);
-        boolean spk = prefs.getBoolean("speaker", false);
-        applySpkLook(spkBtn, spk, R.drawable.ic_volume_up);
-
-	connect.setEnabled(!other && idle && !reg && !conn);
-        disconnect.setEnabled(reg || conn);
-        // VPN: connect available when inactive and no call; disconnect available when active/connecting
+    /** VPN: connect available when inactive and no call; disconnect available when active/connecting. */
+    private void renderVpn(boolean mine, boolean other, boolean idle) {
+        boolean vUp = mine && app.vpnUp(), vConn = mine && app.vpnConnecting();
         String saved = prefs.getString("vpnApps", "").trim();
-        int n = saved.isEmpty() ? 0 : saved.split("\\s+").length;
-        vpnAppsBtn.setText("Apps using VPN (MiniSIP" + (n > 0 ? " + " + n : "") + ")");
-        vpnAppsBtn.setEnabled(!other && !vUp && !vConn);   // split tunneling applied on connection start
-        vpnConnect.setEnabled(!other && idle && !vUp && !vConn);
-        if (vUp) {
-            String mobikeStatus = app.vpnMobike() ? "Active" : "Not supported";
-            String sub = "\nMOBIKE: " + mobikeStatus + " | DPD: " + app.vpnDpd();
-            SpannableString span = new SpannableString("VPN connect" + sub);
-            span.setSpan(new RelativeSizeSpan(0.7f), 11, span.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-            vpnConnect.setText(span);
-            vpnConnect.setPadding(0, dp(12), 0, dp(12));
-        } else {
-            vpnConnect.setText("VPN connect");
-            vpnConnect.setPadding(0, dp(14), 0, dp(14));
-        }
-        vpnDisconnect.setEnabled(vUp || vConn);
+        int extraApps = saved.isEmpty() ? 0 : saved.split("\\s+").length;
+        String vpnDetails = !vUp ? null
+                : "MOBIKE: " + (app.vpnMobike() ? "Active" : "Not supported") + " | DPD: " + app.vpnDpd();
+        // split tunneling is applied on connection start
+        vpn.render(!other && !vUp && !vConn, extraApps, !other && idle && !vUp && !vConn, vUp || vConn,
+                mine ? app.vpnStatus() : other ? busyText() : "VPN: disconnected", vpnDetails);
+    }
+
+    private String busyText() {
+        return "Busy: session in use by page " + (app.lastPage() + 1);
     }
 
     /**
-     * Auto-saves input field values to page preferences as text changes.
+     * Server and login configuration determines page creation eligibility.
      */
-    private void save(TextInputEditText e, String key) {
-        e.addTextChangedListener(new TextWatcher() {
-            @Override
-            public void beforeTextChanged(CharSequence s, int a, int b, int c) {
-            }
-
-            @Override
-            public void onTextChanged(CharSequence s, int a, int b, int c) {
-            }
-
-            @Override
-            public void afterTextChanged(Editable s) {
-                if (loading) return;
-                prefs.edit().putString(key, s.toString()).apply();
-                // server and login configuration determines page creation eligibility
-                if (key.equals("server") || key.equals("login")) {
-                    if (getActivity() instanceof MainActivity)
-                        ((MainActivity) getActivity()).pagesChanged();
-                }
-            }
-        });
-    }
-
-    /**
-     * Подтягивает поле из настроек (их мог поменять другой экземпляр этой же страницы).
-     */
-    private void load(TextInputEditText e, String key) {
-        String v = prefs.getString(key, "");
-        if (text(e).equals(v)) return;
-        loading = true;
-        e.setText(v);
-        loading = false;
-    }
-
-    private Block createBlock(int blockTag) {
-        Context ctx = requireContext();
-        MaterialCardView card = new MaterialCardView(ctx);
-        card.setTag(blockTag);
-        card.setRadius(dp(16));
-        card.setCardElevation(dp(0));
-        card.setStrokeWidth(dp(1));
-
-        int attrId = ctx.getResources().getIdentifier("colorOutline", "attr", ctx.getPackageName());
-        if (attrId == 0)
-            attrId = ctx.getResources().getIdentifier("colorOutline", "attr", "com.google.android.material");
-        int strokeColor = attrId != 0 ? MaterialColors.getColor(card, attrId, 0x44888888) : 0x44888888;
-        card.setStrokeColor(strokeColor);
-
-        LinearLayout container = new LinearLayout(ctx);
-        container.setOrientation(LinearLayout.VERTICAL);
-        int pad = dp(16);
-        container.setPadding(pad, pad, pad, pad);
-
-        card.addView(container, new ViewGroup.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        return new Block(card, container);
-    }
-
-    private void setupCardDragAndDrop(MaterialCardView card, int tag, LinearLayout col) {
-        card.setOnLongClickListener(v -> {
-            currentlyDraggedCard = card;
-            ClipData data = ClipData.newPlainText("blockTag", String.valueOf(tag));
-            View.DragShadowBuilder shadow = new View.DragShadowBuilder(v);
-            v.startDragAndDrop(data, shadow, card, 0);
-            return true;
-        });
-
-        card.setOnDragListener((v, event) -> {
-            switch (event.getAction()) {
-                case DragEvent.ACTION_DRAG_STARTED:
-                    if (currentlyDraggedCard == card) {
-                        card.setAlpha(0.2f);
-                    }
-                    return true;
-
-                case DragEvent.ACTION_DRAG_ENTERED:
-                case DragEvent.ACTION_DRAG_LOCATION:
-                    if (currentlyDraggedCard != null && currentlyDraggedCard != card) {
-                        int indexA = col.indexOfChild(currentlyDraggedCard);
-                        int indexB = col.indexOfChild(card);
-                        if (indexA >= 0 && indexB >= 0 && indexA != indexB) {
-                            col.removeView(currentlyDraggedCard);
-                            col.addView(currentlyDraggedCard, indexB);
-                        }
-                    }
-                    return true;
-
-                case DragEvent.ACTION_DROP:
-                    if (currentlyDraggedCard != null) {
-                        currentlyDraggedCard.setAlpha(1.0f);
-                    }
-                    saveBlockOrder(col);
-                    return true;
-
-                case DragEvent.ACTION_DRAG_ENDED:
-                    if (currentlyDraggedCard != null) {
-                        currentlyDraggedCard.setAlpha(1.0f);
-                        currentlyDraggedCard = null;
-                    }
-                    saveBlockOrder(col);
-                    return true;
-            }
-            return true;
-        });
-    }
-
-    private void saveBlockOrder(LinearLayout col) {
-        StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < col.getChildCount(); i++) {
-            View child = col.getChildAt(i);
-            if (child.getTag() instanceof Integer) {
-                if (sb.length() > 0) sb.append(',');
-                sb.append(child.getTag());
-            }
-        }
-        prefs.edit().putString("blockOrder", sb.toString()).apply();
-    }
-
-    private void cancelHoldTimer() {
-        if (revealDeleteRunnable != null) {
-            gestureHandler.removeCallbacks(revealDeleteRunnable);
-            revealDeleteRunnable = null;
+    private void onFieldSaved(String key) {
+        if (key.equals("server") || key.equals("login")) {
+            if (getActivity() instanceof MainActivity)
+                ((MainActivity) getActivity()).pagesChanged();
         }
     }
 
@@ -1418,482 +626,11 @@ public final class SettingsFragment extends Fragment {
                 null);
     }
 
+    private String vpnText(int field) {
+        return text(vpn.field(field));
+    }
+
     private int dp(int v) {
-        return (int) (v * getResources().getDisplayMetrics().density);
-    }
-
-    // ---------- Layout Utilities ----------
-
-    private LinearLayout.LayoutParams row(int top) {
-        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        p.topMargin = top;
-        return p;
-    }
-
-    private TextView simpleTitle(LinearLayout parent, String text) {
-        Context ctx = parent.getContext();
-        TextView t = new TextView(ctx);
-        t.setText(text);
-        t.setTextAppearance(android.R.style.TextAppearance_Medium);
-        parent.addView(t, row(0));
-        return t;
-    }
-
-    private LogView title(LinearLayout parent, String text, int top, LogBuffer buffer) {
-        Context ctx = parent.getContext();
-        LogView area = new LogView(ctx, buffer);
-
-        LinearLayout head = new LinearLayout(ctx);
-        head.setOrientation(LinearLayout.HORIZONTAL);
-        head.setGravity(Gravity.CENTER_VERTICAL);
-
-        TextView t = new TextView(ctx);
-        t.setText(text);
-        t.setTextAppearance(android.R.style.TextAppearance_Medium);
-        head.addView(t, new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-        TextView logLabel = new TextView(ctx);
-        logLabel.setText("Log");
-        logLabel.setTextAppearance(android.R.style.TextAppearance_Small);
-        logLabel.setPadding(dp(6), 0, dp(6), 0);
-        head.addView(logLabel);
-        head.addView(area.toggle);
-
-        parent.addView(head, row(top));
-
-        return area;
-    }
-
-    /**
-     * Creates VPN block title header with log toggle widget.
-     */
-   private LogView titleVpn(LinearLayout parent, String text, int top, LogBuffer buffer) {
-        Context ctx = parent.getContext();
-        LogView area = new LogView(ctx, buffer);
-
-        LinearLayout head = new LinearLayout(ctx);
-        head.setOrientation(LinearLayout.HORIZONTAL);
-        head.setGravity(Gravity.CENTER_VERTICAL);
-
-        TextView t = new TextView(ctx);
-        t.setText(text);
-        t.setTextAppearance(android.R.style.TextAppearance_Medium);
-        head.addView(t, new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-        TextView logLabel = new TextView(ctx);
-        logLabel.setText("Log");
-        logLabel.setTextAppearance(android.R.style.TextAppearance_Small);
-        logLabel.setPadding(dp(6), 0, dp(6), 0);
-        head.addView(logLabel);
-        head.addView(area.toggle);
-
-        parent.addView(head, row(top));
-
-        return area;
-    }
-
-    private MaterialButton smallButton(Context ctx, String label) {
-        MaterialButton b = new MaterialButton(ctx);
-        b.setText(label);
-        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
-        b.setLayoutParams(new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        return b;
-    }
-
-   private void saveLogText(String prefix, String text) {
-        if (text.trim().isEmpty()) {
-            Toast.makeText(requireContext(), "Log is empty", Toast.LENGTH_SHORT).show();
-            return;
-        }
-        if (Build.VERSION.SDK_INT <= 28
-                && requireContext().checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE)
-                != PackageManager.PERMISSION_GRANTED) {
-            pendingSave = () -> saveLogText(prefix, text);
-            storagePermission.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE);
-            return;
-        }
-        String result = LogFile.save(requireContext(), prefix, text);
-        Toast.makeText(requireContext(),
-                result.startsWith("error:") ? result : "Saved: " + result,
-                Toast.LENGTH_LONG).show();
-    }
-
-    private TextView body(LinearLayout parent, int top) {
-        TextView t = new TextView(parent.getContext());
-        t.setTextAppearance(android.R.style.TextAppearance_Small);
-        parent.addView(t, row(top));
-        return t;
-    }
-
-    private TextInputEditText field(LinearLayout parent, String hint, String helper, String value,
-                                    int inputType, boolean secret) {
-        TextInputLayout til = new TextInputLayout(parent.getContext());
-        til.setHint(hint);
-        if (helper != null) til.setHelperText(helper);
-        TextInputEditText e = new TextInputEditText(til.getContext());
-        e.setInputType(inputType);
-        e.setText(value);
-        til.addView(e, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        if (secret) {
-            til.setEndIconMode(TextInputLayout.END_ICON_PASSWORD_TOGGLE);
-            til.setEndIconContentDescription("Show password");
-        }
-        parent.addView(til, row(dp(8)));
-        return e;
-    }
-
-    private MaterialButton button(LinearLayout parent, String text, boolean outlined, View.OnClickListener l) {
-        Context ctx = parent.getContext();
-        MaterialButton b = new MaterialButton(ctx);
-        b.setText(text);
-        b.setOnClickListener(l);
-        parent.addView(b, row(dp(8)));
-        return b;
-    }
-
-    private static final class Block {
-        final MaterialCardView card;
-        final LinearLayout container;
-
-        Block(MaterialCardView card, LinearLayout container) {
-            this.card = card;
-            this.container = container;
-        }
-    }
-
-    private boolean callHistoryNearBottom() {
-        if (callHistoryScroll == null) return true;
-        View child = callHistoryScroll.getChildAt(0);
-        if (child == null) return true;
-        int view = callHistoryScroll.getHeight() - callHistoryScroll.getPaddingTop()
-                - callHistoryScroll.getPaddingBottom();
-        if (view <= 0) return true;
-        int content = child.getHeight();
-        return callHistoryScroll.getScrollY() + view >= content - dp(8);
-    }
-
-    private int callHistoryMaxScroll() {
-        if (callHistoryScroll == null) return 0;
-        View child = callHistoryScroll.getChildAt(0);
-        if (child == null) return 0;
-        int view = callHistoryScroll.getHeight() - callHistoryScroll.getPaddingTop()
-                - callHistoryScroll.getPaddingBottom();
-        return Math.max(0, child.getHeight() - view);
-    }
-
-    private void callHistoryScrollToBottom() {
-        int max = callHistoryMaxScroll();
-        if (max > 0) callHistoryScroll.smoothScrollTo(0, max);
-    }
-
-    private void callHistoryScrollToTop() {
-        callHistoryScroll.smoothScrollTo(0, 0);
-    }
-
-    private void resizeCallHistory() {
-        if (callHistoryScroll == null || callHistoryContainer == null) return;
-        callHistoryScroll.post(() -> {
-            if (callHistoryScroll == null || callHistoryContainer == null) return;
-            int w = callHistoryScroll.getWidth();
-            callHistoryContainer.measure(
-                    View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.AT_MOST),
-                    View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
-            int h = callHistoryContainer.getMeasuredHeight();
-            int min = dp(44);
-            int max = dp(300);
-            int target = Math.max(min, Math.min(max, h));
-            ViewGroup.LayoutParams lp = callHistoryScroll.getLayoutParams();
-            if (lp.height != target) {
-                lp.height = target;
-                callHistoryScroll.setLayoutParams(lp);
-            }
-        });
-    }
-
-    private void updateCallHistory(String logText) {
-        if (callHistoryContainer == null || callHistoryScroll == null) return;
-        boolean wasNear = callHistoryNearBottom();
-        callHistoryContainer.removeAllViews();
-        if (logText == null || logText.trim().isEmpty()) {
-            resizeCallHistory();
-	    return;
-        }
-        String[] allLines = logText.split("\n");
-        List<String> validLines = new ArrayList<>();
-        for (String l : allLines) {
-            String trimmed = l.trim();
-            if (!trimmed.isEmpty() && !trimmed.toLowerCase().contains("registered=")) {
-                validLines.add(trimmed);
-            }
-        }
-
-        if (validLines.isEmpty()) {
-            resizeCallHistory();
-	    return;
-        }
-
-        // Group into sessions: a new "dial" starts a session only if the previous
-        // one already finished (hangup/ended/error). Otherwise dial+ringing+
-        // connected+hangup of one call stay in a single chain.
-        List<List<String>> sessions = new ArrayList<>();
-        List<String> currentSession = null;
-        for (String line : validLines) {
-            String lower = line.toLowerCase();
-            if (!isCallEvent(lower)) continue;
-
-            if (currentSession == null) {
-                if (!lower.contains("dial")) continue;
-                currentSession = new ArrayList<>();
-            } else if (lower.contains("dial") && hasTerminalEvent(currentSession)) {
-                sessions.add(currentSession);
-                currentSession = new ArrayList<>();
-            }
-            currentSession.add(line);
-        }
-        if (currentSession != null && !currentSession.isEmpty()) {
-            sessions.add(currentSession);
-        }
-
-        if (sessions.isEmpty()) {
-            resizeCallHistory();
-	    return;
-        }
-
-        Context ctx = requireContext();
-
-        for (List<String> session : sessions) {
-            String phoneNumber = "";
-            for (String sl : session) {
-                String lowerSl = sl.toLowerCase();
-                if (lowerSl.contains("dial")) {
-                    int idx = lowerSl.indexOf("dial");
-                    phoneNumber = sl.substring(idx + 4).trim();
-                    break;
-                }
-            }
-            if (phoneNumber.isEmpty()) {
-                phoneNumber = "Call";
-            }
-
-            String sessionKey = phoneNumber + "_" + session.get(0);
-            boolean isExpanded = expandedSessions.contains(sessionKey);
-
-            LinearLayout rowWrapper = new LinearLayout(ctx);
-            rowWrapper.setOrientation(LinearLayout.VERTICAL);
-            LinearLayout.LayoutParams rwLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            rwLp.bottomMargin = dp(8);
-            rowWrapper.setLayoutParams(rwLp);
-
-            LinearLayout headerLayout = new LinearLayout(ctx);
-            headerLayout.setOrientation(LinearLayout.HORIZONTAL);
-            headerLayout.setGravity(Gravity.CENTER_VERTICAL);
-            headerLayout.setLayoutParams(new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
-            TextView copyBtn = new TextView(ctx);
-            copyBtn.setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_copy, 0, 0, 0);
-            copyBtn.setContentDescription("Copy call session");
-            int pad = dp(6);
-            copyBtn.setPadding(pad, pad, pad, pad);
-            copyBtn.setClickable(true);
-            copyBtn.setFocusable(true);
-            final String num = phoneNumber;
-            copyBtn.setOnClickListener(v -> {
-                StringBuilder sb = new StringBuilder();
-                sb.append("Number: ").append(num).append("\n");
-                for (String sl : session) {
-                    sb.append(sl).append("\n");
-                }
-                ClipboardManager cm = (ClipboardManager) ctx.getSystemService(Context.CLIPBOARD_SERVICE);
-                if (cm != null) {
-                    cm.setPrimaryClip(ClipData.newPlainText("Call Session", sb.toString()));
-                    Toast.makeText(ctx, "Call session copied", Toast.LENGTH_SHORT).show();
-                }
-            });
-            headerLayout.addView(copyBtn);
-
-            TextView phoneTv = new TextView(ctx);
-            phoneTv.setText(phoneNumber);
-            phoneTv.setTextAppearance(android.R.style.TextAppearance_Small);
-            phoneTv.setTypeface(null, Typeface.BOLD);
-            phoneTv.setPadding(dp(8), dp(4), dp(8), dp(4));
-            headerLayout.addView(phoneTv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-            LinearLayout stackContainer = new LinearLayout(ctx);
-            stackContainer.setOrientation(LinearLayout.HORIZONTAL);
-            stackContainer.setGravity(Gravity.CENTER_VERTICAL);
-            int[] stackColors = {0xFFF44336, 0xFFFFD54F, 0xFF4CAF50};
-            for (int j = 0; j < stackColors.length; j++) {
-                View sDot = new View(ctx);
-                int sSize = dp(10);
-                LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(sSize, sSize);
-                if (j > 0) {
-                    sLp.leftMargin = -dp(4);
-                }
-                sDot.setLayoutParams(sLp);
-
-                GradientDrawable sd = new GradientDrawable();
-                sd.setShape(GradientDrawable.OVAL);
-                sd.setColor(stackColors[j]);
-                sd.setStroke(dp(1), 0xFFFFFFFF);
-                sDot.setBackground(sd);
-
-                stackContainer.addView(sDot);
-            }
-            headerLayout.addView(stackContainer);
-
-            TextView expandIndicator = new TextView(ctx);
-            expandIndicator.setCompoundDrawablesWithIntrinsicBounds(
-                    isExpanded ? R.drawable.ic_expand_less : R.drawable.ic_expand_more, 0, 0, 0);
-            expandIndicator.setContentDescription("Toggle call details");
-            expandIndicator.setPadding(dp(8), dp(4), dp(8), dp(4));
-            headerLayout.addView(expandIndicator);
-
-            rowWrapper.addView(headerLayout);
-
-            HorizontalScrollView hScroll = new HorizontalScrollView(ctx);
-            hScroll.setHorizontalScrollBarEnabled(false);
-            LinearLayout.LayoutParams hsLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            hsLp.leftMargin = dp(24);
-            hsLp.topMargin = dp(2);
-            hScroll.setLayoutParams(hsLp);
-            hScroll.setVisibility(isExpanded ? View.VISIBLE : View.GONE);
-
-            LinearLayout dotContainer = new LinearLayout(ctx);
-            dotContainer.setOrientation(LinearLayout.HORIZONTAL);
-            dotContainer.setGravity(Gravity.CENTER_VERTICAL);
-            dotContainer.setPadding(dp(4), 0, dp(4), 0);
-            hScroll.addView(dotContainer, new ViewGroup.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
-            for (int i = 0; i < session.size(); i++) {
-                final String line = session.get(i);
-
-                if (i > 0) {
-                    View lineView = new View(ctx);
-                    int lw = dp(18);
-                    int lh = dp(2);
-                    LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(lw, lh);
-                    lp.gravity = Gravity.CENTER_VERTICAL;
-                    lineView.setLayoutParams(lp);
-                    lineView.setBackgroundColor(0x80FFFFFF);
-                    dotContainer.addView(lineView);
-                }
-
-                View dot = new View(ctx);
-                int size = dp(14);
-                LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(size, size);
-                dotLp.gravity = Gravity.CENTER_VERTICAL;
-                dot.setLayoutParams(dotLp);
-
-                int color = getStatusColor(line);
-                GradientDrawable drawable = new GradientDrawable();
-                drawable.setShape(GradientDrawable.OVAL);
-                drawable.setColor(color);
-                drawable.setStroke(dp(1), 0xFFFFFFFF);
-                dot.setBackground(drawable);
-
-                dot.setOnClickListener(v -> {
-                    new MaterialAlertDialogBuilder(ctx)
-                            .setTitle(getEventTitle(line))
-                            .setMessage(line)
-                            .setPositiveButton("Copy", (dialog, which) -> {
-                                ClipboardManager cm = (ClipboardManager) ctx.getSystemService(Context.CLIPBOARD_SERVICE);
-                                if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("call event", line));
-                                Toast.makeText(ctx, "Copied to clipboard", Toast.LENGTH_SHORT).show();
-                            })
-                            .setNegativeButton("Close", null)
-                            .show();
-                });
-
-                dotContainer.addView(dot);
-            }
-
-            headerLayout.setClickable(true);
-            headerLayout.setFocusable(true);
-            headerLayout.setOnClickListener(v -> {
-                boolean expanded = hScroll.getVisibility() == View.VISIBLE;
-                if (expanded) {
-                    hScroll.setVisibility(View.GONE);
-                    expandIndicator.setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_expand_more, 0, 0, 0);
-                    expandedSessions.remove(sessionKey);
-                } else {
-                    hScroll.setVisibility(View.VISIBLE);
-                    expandIndicator.setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_expand_less, 0, 0, 0);
-                    expandedSessions.add(sessionKey);
-                }
-            });
-
-            final String dialNumber = phoneNumber;
-            headerLayout.setOnLongClickListener(v -> {
-                number.setText(dialNumber);
-                Toast.makeText(ctx, "Number inserted", Toast.LENGTH_SHORT).show();
-                return true;
-            });
-
-            rowWrapper.addView(hScroll);
-            callHistoryContainer.addView(rowWrapper);
-        }
-
-        if (wasNear) callHistoryScroll.post(this::callHistoryScrollToBottom);
-	resizeCallHistory();
-    }
-
-    private boolean hasTerminalEvent(List<String> session) {
-        if (session.isEmpty()) return false;
-        String last = session.get(session.size() - 1).toLowerCase();
-        return last.contains("hangup")
-                || last.contains("ended")
-                || last.contains("error");
-    }
-
-    private String getEventTitle(String line) {
-        String lower = line.toLowerCase();
-        if (lower.contains("dial")) {
-            return "Dialing (Дозвон)";
-        } else if (lower.contains("ringing")) {
-            return "Ringing (Гудки)";
-        } else if (lower.contains("connected") || lower.contains("progress")) {
-            return "Call in progress (Разговор)";
-        } else if (lower.contains("transfer")) {
-            return "Transfer (Перевод)";
-        } else if (lower.contains("ended") || lower.contains("hangup") || lower.contains("error")) {
-            return "Call ended (Завершён)";
-        }
-        return "Call Event";
-    }
-
-    private boolean isCallEvent(String lowerLine) {
-        return lowerLine.contains("dial")
-                || lowerLine.contains("ringing")
-                || lowerLine.contains("connected")
-                || lowerLine.contains("hangup")
-                || lowerLine.contains("ended")
-                || lowerLine.contains("transfer")
-                || lowerLine.contains("error");
-    }
-
-    private int getStatusColor(String line) {
-        int color = 0xFF9E9E9E; // gray
-        String lower = line.toLowerCase();
-        if (lower.contains("dial")) {
-            color = 0xFFFF9800; // Orange for dial
-        } else if (lower.contains("ringing")) {
-            color = 0xFFFFD54F; // Yellow/Gold for ringing
-        } else if (lower.contains("connected") || lower.contains("progress")) {
-            color = 0xFF4CAF50; // Green for call connected
-        } else if (lower.contains("transfer")) {
-            color = 0xFF9C27B0; // Purple for transfer
-        } else if (lower.contains("ended") || lower.contains("error") || lower.contains("hangup") || lower.contains("registered=false")) {
-            color = 0xFFF44336; // Red for ended
-        }
-        return color;
+        return UiKit.dp(requireContext(), v);
     }
 }

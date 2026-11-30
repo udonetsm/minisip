@@ -77,7 +77,7 @@ final class SipImpl implements Sip {
     }
 
     /**
-     * Тело message/sipfrag: "SIP/2.0 200 OK" -> код.
+     * Extracts the status code from a message/sipfrag body: "SIP/2.0 200 OK" -> 200.
      */
     private static int sipfragCode(String body) {
         if (body == null) return 0;
@@ -248,13 +248,14 @@ final class SipImpl implements Sip {
             if (call != null) return;
             if (ip == null) {
                 log("call failed: no network");
-                lis.onEnded("no network");
+                lis.onInvite(503);
                 return;
             }
             String n = number.trim().replace("#", "%23");
             int rtp = media.open();
             if (rtp < 0) {
-                lis.onEnded("no free RTP port");
+                log("call failed: no free RTP port");
+                lis.onInvite(500);
                 return;
             }
             Call k = new Call();
@@ -270,7 +271,7 @@ final class SipImpl implements Sip {
             k.dh = host;
             k.dp = port;
             call = k;
-            k.tx = new Tx(invite(k), host, port, () -> end(k, "no answer"));
+            k.tx = new Tx(invite(k), host, port, () -> failInvite(k, 408, "no answer"));
             k.tx.start();
         });
     }
@@ -292,10 +293,12 @@ final class SipImpl implements Sip {
             String uri = t.startsWith("sip:") ? t
                     : "sip:" + (t.contains("@") ? t : t + "@" + host);
             k.referCseq = ++k.cseq;
+            k.notifyCode = 0;
             log("REFER → " + uri);
             Tx tx = new Tx(refer(k, uri), k.dh, k.dp, () -> {
                 log("transfer: no response");
                 k.referCseq = 0;
+                if (call == k) lis.onRefer(408);
             });
             bg.put(k.id + "|" + k.referCseq + "|REFER", tx);
             tx.start();
@@ -309,7 +312,7 @@ final class SipImpl implements Sip {
             if (k == null) return;
             if (k.state == CONNECTED) bye(k);
             else cancel(k);
-            end(k, "ended");
+            end(k);
         });
     }
 
@@ -318,7 +321,8 @@ final class SipImpl implements Sip {
         lport = udp.open(0, this::onPacket);
         ip = lport > 0 ? udp.localIp(host, port) : null;
         if (ip == null) {
-            lis.onRegistered(false, "no network or server not found (" + udp.error() + ")");
+            log("register failed: no network or server not found (" + udp.error() + ")");
+            lis.onRegister(503);
             regTimer = ex.schedule(() -> guard(this::startReg), 20, TimeUnit.SECONDS);
             return;
         }
@@ -350,7 +354,7 @@ final class SipImpl implements Sip {
                 "From: " + aor + ";tag=" + regTag, "To: " + aor,
                 "Call-ID: " + regId, "CSeq: " + regCseq + " REGISTER",
                 "Contact: " + contact(), "Expires: 120", "User-Agent: minisip", auth));
-        regTx = new Tx(m, host, port, () -> regFail("server not responding", true));
+        regTx = new Tx(m, host, port, () -> regFail(408, "server not responding", true));
         regTx.start();
     }
 
@@ -365,7 +369,7 @@ final class SipImpl implements Sip {
             log(c + " received");
             String a = regAuth ? null : authHeader(m, "REGISTER", "sip:" + host);
             if (a == null) {
-                regFail("invalid login or password", false);
+                regFail(c, "invalid login or password", false);
                 return;
             }
             regAuth = true;
@@ -381,19 +385,19 @@ final class SipImpl implements Sip {
             } catch (NumberFormatException ignored) {
             }
             log("registered ok (expires=" + exp + ")");
-            lis.onRegistered(true, "");
+            lis.onRegister(c);
             regTimer = ex.schedule(() -> guard(this::doRegister), Math.max(20, exp / 2),
                     TimeUnit.SECONDS);
         } else {
-            regFail(c + " " + m.reason(), c >= 500);
+            regFail(c, c + " " + m.reason(), c >= 500);
         }
     }
 
     // ================= Server Requests =================
 
-    private void regFail(String why, boolean retry) {
+    private void regFail(int code, String why, boolean retry) {
         log("register failed: " + why);
-        lis.onRegistered(false, why);
+        lis.onRegister(code);
         if (retry) regTimer = ex.schedule(() -> guard(this::startReg), 20, TimeUnit.SECONDS);
     }
 
@@ -424,6 +428,8 @@ final class SipImpl implements Sip {
                 if (reqVk == null || reqVk.equals(respVk)) {
                     bg.remove(m.key());
                     t.stop();
+                    if (cm.equals("BYE")) lis.onBye(m.status());
+                    else if (cm.equals("CANCEL")) lis.onCancel(m.status());
                 }
             }
         }
@@ -449,7 +455,10 @@ final class SipImpl implements Sip {
                 if (s != null) {
                     media.start(s[0], Integer.parseInt(s[1]), Integer.parseInt(s[2]));
                 }
-                lis.onRinging();
+            }
+            if (c != k.provisional) {
+                k.provisional = c;
+                lis.onInvite(c);
             }
             return;
         }
@@ -470,7 +479,7 @@ final class SipImpl implements Sip {
             send(ackFail(k, m), host, port);
             String a = k.auth != null ? null : authHeader(m, "INVITE", k.uri);
             if (a == null) {
-                end(k, "authentication error");
+                failInvite(k, c, "authentication error");
                 return;
             }
             k.auth = a;
@@ -478,13 +487,12 @@ final class SipImpl implements Sip {
             k.inviteCseq = k.cseq;
             k.branch = branch();
             trackInvite(via(k.branch));
-            k.tx = new Tx(invite(k), host, port, () -> end(k, "no answer"));
+            k.tx = new Tx(invite(k), host, port, () -> failInvite(k, 408, "no answer"));
             k.tx.start();
         } else if (c >= 300) {
             sentInvites.remove(viaKey(via(k.branch)));
             send(ackFail(k, m), host, port);
-            log("call failed: " + c + " " + m.reason());
-            end(k, c + " " + m.reason());
+            failInvite(k, c, c + " " + m.reason());
         } else {                                  // 2xx
             sentInvites.remove(viaKey(via(k.branch)));
             k.to = m.get("to");
@@ -502,11 +510,11 @@ final class SipImpl implements Sip {
                     && media.start(s[0], Integer.parseInt(s[1]), Integer.parseInt(s[2]));
             if (!ok) {
                 bye(k);
-                end(k, "media error");
+                failInvite(k, 488, "media error");
                 return;
             }
             k.state = CONNECTED;
-            lis.onConnected();
+            lis.onInvite(c);
         }
     }
 
@@ -658,7 +666,10 @@ final class SipImpl implements Sip {
                     break;
                 }
                 send(response(m, 200, "OK", null, null, ""), h, p);
-                end(k, "remote party ended call");
+                if (call == k) {
+                    end(k);
+                    lis.onRemoteBye(200);
+                }
                 break;
             case "CANCEL":
                 String ck = viaKey(m);
@@ -685,7 +696,12 @@ final class SipImpl implements Sip {
                 send(response(m, 200, "OK", null, null, ""), h, p);
                 if ("refer".equals(Msg.eventName(m.get("event")))) {
                     int code = sipfragCode(m.body);
-                    if (code >= 200) onReferFinal(k, code, sipfragReason(m.body));
+                    if (code >= 200) {
+                        onReferFinal(k, code, sipfragReason(m.body));
+                    } else if (code > 0 && call == k && k.referCseq > 0 && code != k.notifyCode) {
+                        k.notifyCode = code;
+                        lis.onNotify(code);
+                    }
                 }
                 break;
             default:
@@ -710,7 +726,7 @@ final class SipImpl implements Sip {
                 "Via: " + via(k.branch), "Max-Forwards: 70",
                 "From: " + k.from, "To: <" + k.uri + ">",
                 "Call-ID: " + k.id, "CSeq: " + k.cseq + " CANCEL"));
-        reliable(m, k.id + "|" + k.cseq + "|CANCEL", k.dh, k.dp);
+        reliable(m, k.id + "|" + k.cseq + "|CANCEL", k.dh, k.dp, () -> lis.onCancel(408));
     }
 
     private void bye(Call k) {
@@ -720,7 +736,8 @@ final class SipImpl implements Sip {
         addRoutes(k, l);
         l.addAll(hdrs("From: " + k.from, "To: " + k.to, "Call-ID: " + k.id,
                 "CSeq: " + n + " BYE", "User-Agent: minisip"));
-        reliable(msg("BYE " + reqUri(k) + " SIP/2.0", "", l), k.id + "|" + n + "|BYE", k.dh, k.dp);
+        reliable(msg("BYE " + reqUri(k) + " SIP/2.0", "", l), k.id + "|" + n + "|BYE", k.dh, k.dp,
+                () -> lis.onBye(408));
     }
 
     private String ack2xx(Call k) {
@@ -761,14 +778,16 @@ final class SipImpl implements Sip {
         if (c >= 300) {
             log("transfer failed: " + c + " " + m.reason());
             k.referCseq = 0;
+            lis.onRefer(c);
             return;
         }
         log("202 Accepted");
         k.referTimer = ex.schedule(() -> guard(() -> {
             if (k.referCseq == 0) return;
             log("transfer: no NOTIFY");
-            onReferFinal(k, 0, "no notify");
+            onReferFinal(k, 408, "no notify");
         }), 32, TimeUnit.SECONDS);
+        lis.onRefer(c);
     }
 
     /**
@@ -782,12 +801,10 @@ final class SipImpl implements Sip {
             k.referTimer = null;
         }
         if (call != k) return;
-        String msg = code == 0 ? "transfer " + reason
-                : code < 300 ? "transferred"
-                  : "transfer failed: " + code + " " + reason;
-        log(msg);
+        log(code < 300 ? "transferred" : "transfer failed: " + code + " " + reason);
         bye(k);
-        end(k, msg);
+        end(k);
+        lis.onNotify(code);
     }
 
     /**
@@ -846,7 +863,7 @@ final class SipImpl implements Sip {
         return null;
     }
 
-    private void end(Call k, String reason) {
+    private void end(Call k) {
         if (call != k) return;
         call = null;
         closedCall = k;
@@ -861,11 +878,20 @@ final class SipImpl implements Sip {
             k.referTimer = null;
         }
         media.stop();
-        lis.onEnded(reason);
     }
 
-    private void reliable(String m, String key, String h, int p) {
-        Tx t = new Tx(m, h, p, null);
+    /**
+     * Ends the call if it is still current and reports the INVITE result code.
+     */
+    private void failInvite(Call k, int code, String why) {
+        if (call != k) return;
+        log("call failed: " + why);
+        end(k);
+        lis.onInvite(code);
+    }
+
+    private void reliable(String m, String key, String h, int p, Runnable onTimeout) {
+        Tx t = new Tx(m, h, p, onTimeout);
         bg.put(key, t);
         t.start();
     }
@@ -888,6 +914,7 @@ final class SipImpl implements Sip {
         int remoteCseq;
         String remoteMethod;
         boolean ringing;
+        int provisional, notifyCode;
         Tx tx;
         int referCseq;
         ScheduledFuture<?> referTimer;

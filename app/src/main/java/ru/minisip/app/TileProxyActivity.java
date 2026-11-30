@@ -35,7 +35,7 @@ public final class TileProxyActivity extends Activity {
 
     private void proceed() {
         App app = (App) getApplication();
-        if (!(app.vpnUp || app.vpnConnecting) && PageStore.firstConfiguredVpnPage(this) < 0) {
+        if (!app.vpnActive() && PageStore.firstConfiguredVpnPage(this) < 0) {
             android.widget.Toast.makeText(this, "VPN: page not configured", android.widget.Toast.LENGTH_LONG).show();
             Intent open = new Intent(this, MainActivity.class);
             open.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
@@ -73,7 +73,7 @@ public final class TileProxyActivity extends Activity {
 
     private void runToggle() {
         App app = (App) getApplication();
-        if (!(app.vpnUp || app.vpnConnecting) && PageStore.firstConfiguredVpnPage(this) < 0) {
+        if (!app.vpnActive() && PageStore.firstConfiguredVpnPage(this) < 0) {
             android.widget.Toast.makeText(this, "VPN: page not configured", android.widget.Toast.LENGTH_LONG).show();
             Intent open = new Intent(this, MainActivity.class);
             open.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);

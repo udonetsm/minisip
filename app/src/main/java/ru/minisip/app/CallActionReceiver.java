@@ -17,18 +17,18 @@ public final class CallActionReceiver extends BroadcastReceiver {
     @Override
     public void onReceive(Context context, Intent intent) {
         App app = (App) context.getApplicationContext();
-        if (app.state == App.IDLE) return;
+        if (app.state() == App.IDLE) return;
         String action = intent.getAction();
         if (ACTION_SPEAKER.equals(action)) {
             boolean on = !app.isSpeakerOn();
-            PageStore.prefs(context, app.lastPage).edit().putBoolean("speaker", on).apply();
+            PageStore.prefs(context, app.lastPage()).edit().putBoolean("speaker", on).apply();
             app.setSpeaker(on);
         } else if (ACTION_MUTE.equals(action)) {
             boolean m = !app.isMuted();
-            PageStore.prefs(context, app.lastPage).edit().putBoolean("muted", m).apply();
+            PageStore.prefs(context, app.lastPage()).edit().putBoolean("muted", m).apply();
             app.setMute(m);
         } else if (ACTION_HANGUP.equals(action)) {
-            app.hangup(app.lastPage);
+            app.hangup(app.lastPage());
         }
     }
 }

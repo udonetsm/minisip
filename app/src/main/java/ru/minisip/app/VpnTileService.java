@@ -23,7 +23,7 @@ public final class VpnTileService extends TileService {
         Tile t = getQsTile();
         if (t == null) return;
         Application app = getApplication();
-        boolean active = app instanceof App && (((App) app).vpnUp || ((App) app).vpnConnecting);
+        boolean active = app instanceof App && ((App) app).vpnActive();
         t.setLabel("MiniSIP VPN");
         t.setIcon(Icon.createWithResource(this, R.drawable.ic_launcher_monochrome));
         t.setState(active ? Tile.STATE_ACTIVE : Tile.STATE_INACTIVE);
@@ -34,7 +34,7 @@ public final class VpnTileService extends TileService {
         super.onClick();
         StatusService.start(this);
         App app = (App) getApplication();
-        boolean isUp = app.vpnUp || app.vpnConnecting;
+        boolean isUp = app.vpnActive();
         if (!isUp && PageStore.firstConfiguredVpnPage(this) < 0) {
             Toast.makeText(this, "VPN: page not configured", Toast.LENGTH_LONG).show();
             Intent intent = new Intent(this, MainActivity.class);
@@ -52,7 +52,7 @@ public final class VpnTileService extends TileService {
 	// If VPN consent is already granted, toggle directly without launching an Activity.
         // This keeps the Quick Settings panel from collapsing.
         if (VpnService.prepare(this) == null) {
-            final boolean wasActive = app.vpnUp || app.vpnConnecting;
+            final boolean wasActive = app.vpnActive();
             String msg = app.toggleVpnFromTile(this);
             if (msg != null) {
                 Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
@@ -69,7 +69,7 @@ public final class VpnTileService extends TileService {
                 Tile t2 = getQsTile();
                 if (t2 == null) return;
                 App a = (App) getApplication();
-                boolean active = a.vpnUp || a.vpnConnecting;
+                boolean active = a.vpnActive();
                 t2.setState(active ? Tile.STATE_ACTIVE : Tile.STATE_INACTIVE);
                 t2.updateTile();
             }, 1500);

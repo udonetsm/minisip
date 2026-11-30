@@ -44,19 +44,35 @@ public interface Sip {
     void hangup();
 
     interface Listener {
-        default void onRegistered(boolean ok, String info) {
+        /** Final REGISTER status code. */
+        default void onRegister(int code) {
         }
 
-        default void onRinging() {
+        /** Status code of the current outgoing INVITE. */
+        default void onInvite(int code) {
         }
 
-        default void onConnected() {
+        /** Final status code of a BYE sent by this client. */
+        default void onBye(int code) {
+        }
+
+        /** The remote party ended the current call; code is the response sent to its BYE. */
+        default void onRemoteBye(int code) {
+        }
+
+        /** Final status code of a CANCEL sent by this client. */
+        default void onCancel(int code) {
+        }
+
+        /** Final REFER status code. */
+        default void onRefer(int code) {
         }
 
         /**
-         * Invoked when call terminates for any reason.
+         * Transfer status code taken from the NOTIFY sipfrag body.
+         * A final code (200 and above) also means that the call has ended.
          */
-        default void onEnded(String reason) {
+        default void onNotify(int code) {
         }
     }
 }
