@@ -131,7 +131,7 @@ final class SipImpl implements Sip {
     private static String id() {
         return String.format("%016x", RND.nextLong());
     }
-
+    //Hardcoded salt - change to rand string if possible. 
     private static String branch() {
         return "z9hG4bK" + id();
     }
