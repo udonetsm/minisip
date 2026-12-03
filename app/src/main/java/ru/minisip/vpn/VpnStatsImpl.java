@@ -36,9 +36,9 @@ final class VpnStatsImpl implements VpnStats {
     }
 
     @Override
-    public String reconnectingStatus(int attempt, String reason, String extra) {
+    public String reconnectingStatus(int attempt, int code, String extra) {
         String att = attempt > 99 ? ">99" : String.valueOf(attempt);
-        boolean noNet = "waiting for network".equals(reason);
+        boolean noNet = code == Vpn.RECON_NO_NETWORK;
         return (noNet ? "🔴 VPN: no network, waiting" : "🟡 VPN: reconnecting (attempt " + att + ")")
                 + summary(extra);
     }

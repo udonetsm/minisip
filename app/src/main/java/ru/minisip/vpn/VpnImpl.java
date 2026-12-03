@@ -205,7 +205,7 @@ final class VpnImpl implements Vpn {
     @Override
     public synchronized void disconnect() {
         want = false;
-        cancel("disconnected");
+        cancel(DOWN_USER, "disconnected");
     }
 
     /**
@@ -233,14 +233,19 @@ final class VpnImpl implements Vpn {
     }
 
     /**
-     * Система отозвала VPN у экземпляра сервиса s. Реагируем только если это ТЕКУЩИЙ экземпляр:
-     * onRevoke от старого, уже заменённого экземпляра (мы сами пересоздаём сервис) сеанс не трогает.
+     * TunService.onRevoke: the VPN was revoked by another VPN.
+     * Act only if s is (or may be) the current instance. Stale instance when svc != null is ignored
+     * (we recreate the service ourselves). Startup window (svc == null, want == true): adopt s as
+     * current — another VPN is taking over, so the session must be cancelled.
      */
     synchronized void revoked(TunService s) {
         log("onRevoke from " + System.identityHashCode(s) + ", current "
                 + (svc == null ? "none" : String.valueOf(System.identityHashCode(svc))));
-        if (s != svc) return;
-        cancel("VPN was revoked by another VPN");
+        if (s != svc) {
+            if (svc != null || !want) return;
+            svc = s;
+        }
+        cancel(DOWN_REVOKED, "VPN was revoked by another VPN");
     }
 
     // ---------------------------------------------------------------- network
@@ -316,31 +321,25 @@ final class VpnImpl implements Vpn {
         if (t != null) t.stop(reason);
         reconnects++;
         lis.onPingLoss(0);                            // new reconnect: Loss reset to 0
-        lis.onReconnecting(reason, 1);                // 1 = start of new cycle
+        lis.onReconnecting(RECON_RETRY, 1);           // 1 = start of new cycle
         startRecovery(SETTLE_MS, false);
     }
 
     /**
      * Stops session and recovery thread, notifies onDown.
      */
-    private void cancel(String reason) {
+    private void cancel(int code, String reason) {
+        boolean wasRunning = running;
         gen++;
         Thread r = recovery;
         recovery = null;
         Tunnel t = tunnel;
-        if (r != null) {
-            r.interrupt();
-            tunnel = null;
-            if (t != null) t.stop(reason);
-            ctx.stopService(new Intent(ctx, TunService.class));
-            clear();
-            lis.onDown(reason);
-        } else if (t != null) {            // Guard notifies onDown, stops service and clears state
-            t.stop(reason);
-        } else {
-            ctx.stopService(new Intent(ctx, TunService.class));
-            clear();
-        }
+        tunnel = null;                     // detach first: Guard ignores this tunnel from now on
+        if (r != null) r.interrupt();
+        if (t != null) t.stop(reason);
+        ctx.stopService(new Intent(ctx, TunService.class));
+        clear();
+        if (wasRunning) lis.onDown(code, reason);
     }
 
     /**
@@ -354,7 +353,7 @@ final class VpnImpl implements Vpn {
         if (t != null) t.stop(reason);
         ctx.stopService(new Intent(ctx, TunService.class));
         clear();
-        lis.onDown(reason);
+        lis.onDown(DOWN_FAILED, reason);
     }
 
     private void clear() {
@@ -408,7 +407,7 @@ final class VpnImpl implements Vpn {
                         if (g != gen) return;
                         if (!told) {
                             told = true;
-                            lis.onReconnecting("waiting for network", attempts);
+                            lis.onReconnecting(RECON_NO_NETWORK, attempts);
                         }
                     }
                     Thread.sleep(500);
@@ -417,7 +416,7 @@ final class VpnImpl implements Vpn {
                 Tunnel t;
                 synchronized (this) {
                     if (g != gen) return;
-                    if (attempts > 1) lis.onReconnecting("reconnecting", attempts);
+                    if (attempts > 1) lis.onReconnecting(RECON_RETRY, attempts);
                     t = launch(gd);
                 }
                 boolean finished = gd.done.await(ATTEMPT_MS, TimeUnit.MILLISECONDS);
@@ -490,7 +489,7 @@ final class VpnImpl implements Vpn {
         }
 
         @Override
-        public void onDown(String reason) {
+        public void onDown(int code, String reason) {
             log("tunnel down: " + reason + " (wasUp=" + ok + ")");
             why = reason;
             Tunnel o = owner;
@@ -500,7 +499,7 @@ final class VpnImpl implements Vpn {
                     tunnel = null;
                     ctx.stopService(new Intent(ctx, TunService.class));
                     clear();
-                    lis.onDown(reason);
+                    lis.onDown(code, reason);
                 }
             }
             done.countDown();
@@ -510,14 +509,14 @@ final class VpnImpl implements Vpn {
          * Active tunnel lost: reconnecting.
          */
         @Override
-        public void onReconnecting(String reason) {
-            log("tunnel lost: " + reason);
+        public void dropped(String why) {
+            log("tunnel lost: " + why);
             synchronized (VpnImpl.this) {
                 if (tunnel != owner) return;
                 tunnel = null;
                 reconnects++;
                 lis.onPingLoss(0);                    // connection drop: Loss reset to 0
-                lis.onReconnecting(reason, 1);
+                lis.onReconnecting(RECON_RETRY, 1);
                 startRecovery(SETTLE_MS, false);
             }
         }

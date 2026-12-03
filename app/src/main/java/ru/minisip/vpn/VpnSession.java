@@ -57,6 +57,7 @@ public interface VpnSession extends Vpn.Listener {
 
     int lossCount();
 
+    /** Shows an error status. error is display text without a status icon. */
     void showError(String error);
 
     void setStrict(boolean on);

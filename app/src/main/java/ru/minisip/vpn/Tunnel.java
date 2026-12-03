@@ -8,10 +8,12 @@ import java.net.DatagramSocket;
 import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.SocketTimeoutException;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Queue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -57,16 +59,24 @@ final class Tunnel {
     static final long IKE_REKEY_TIMEOUT_MS = 30_000;
     static final long PROBE_GAP_MS = 10_000;
     /**
-     * Сколько ждём возврата ESP после первого heal, прежде чем пересоздавать туннель.
+     * How long a heal series may run without ESP returning (MOBIKE) before the tunnel is recreated.
      */
     static final long HEAL_GIVE_UP_MS = 120_000;
     /**
-     * Без MOBIKE heal не умеет переключить путь: новый сокет сервер для IKE не подхватит,
-     * его ответы уйдут на старый порт. Единственный рычаг — пересоздать туннель, поэтому
-     * окно короче, чтобы АТС не теряла регистрацию на минуты.
+     * Same as HEAL_GIVE_UP_MS, but without MOBIKE. Heal cannot switch the path: the server
+     * does not accept a new socket for IKE and replies to the old port. The only lever is
+     * recreating the tunnel, so the window is shorter to keep the PBX registration alive.
      */
     static final long HEAL_GIVE_UP_PLAIN_MS = 30_000;
     static final long HEAL_MIN_GAP_MS = 5_000;
+    /**
+     * A heal series with no accepted attempt for this long is stale and starts over.
+     */
+    static final long HEAL_SERIES_STALE_MS = 180_000;
+    /**
+     * Minimum age of a heal series before the probe may drop the tunnel.
+     */
+    static final long PROBE_SERIES_MIN_MS = 10_000;
     private static final int RX_BUF = 65535;
     private static final int PING_ID = 0x4D53;
     private static final String TAG = "MiniSIP-VPN";
@@ -75,6 +85,9 @@ final class Tunnel {
     private final AtomicBoolean closed = new AtomicBoolean();
     private final AtomicBoolean probing = new AtomicBoolean();
     private final Object migLock = new Object();
+    private final Object ikeLock = new Object();
+    private final Object ikeActionsLock = new Object();
+    private final Queue<Runnable> ikeActions = new ArrayDeque<>();
     /**
      * Отдельный поток NAT-keepalive: не зависит от online, DPD, watchdog и остального в timers().
      */
@@ -129,10 +142,10 @@ final class Tunnel {
      */
     private volatile long lastIkeRx;
     /**
-     * Consecutively evaluated dead path count.
+     * Current path recovery series: attempt count, start time and throttle state.
      */
-    private volatile int healTries;
-    private volatile long healSince, lastHealAct, lastProbe;
+    private final HealSeries healSeries = new HealSeries();
+    private volatile long lastProbe;
     private volatile String[] probeArgs;                       // probe arguments
     private volatile int pongs;
     private volatile byte[] dpdReq;
@@ -151,7 +164,7 @@ final class Tunnel {
     private byte[] pingSrc, pingDst;
     private InetAddress srv;
     private Ike ike;
-    private Esp esp;
+    private volatile Esp esp;
     /**
      * Старый Esp после rekey: принимаем пакеты, пока сервер не удалит старый SPI.
      */
@@ -269,6 +282,9 @@ final class Tunnel {
     void setOnline(boolean on) {
         boolean was = online;
         online = on;
+        if (!on && was) {
+            healSeries.reset();
+        }
         if (on && !was) {
             kick = true;
             wakeKeep();
@@ -551,7 +567,7 @@ final class Tunnel {
                         if (ip != null) {
                             lastRx = System.currentTimeMillis();
                             lastEspRx = lastRx;
-                            healTries = 0;
+                            healSeries.reset();
                             rxEsp++;
                             if (pong(ip)) {
                                 pongs++;
@@ -585,6 +601,10 @@ final class Tunnel {
                 }
                 if (n < 20 || (b[0] >> 4) != 4) continue;
                 byte[] pkt = esp.wrap(b, n);
+                if (pkt == null) {
+                    lost("ESP sequence exhausted");
+                    break;
+                }
                 sendQuiet(pkt, natPort);
                 txPk++;
             }
@@ -602,6 +622,28 @@ final class Tunnel {
      * IKE message from server: response to our DPD/MOBIKE, server DPD, delete request, rekeying attempt.
      */
     private void onIke(byte[] m) {
+        List<Runnable> actions = new ArrayList<>();
+        synchronized (ikeLock) {
+            onIkeLocked(m, actions);
+            ikeActions.addAll(actions);
+        }
+        drainIkeActions();
+    }
+
+    private void drainIkeActions() {
+        synchronized (ikeActionsLock) {
+            while (true) {
+                Runnable action;
+                synchronized (ikeLock) {
+                    action = ikeActions.poll();
+                }
+                if (action == null) return;
+                action.run();
+            }
+        }
+    }
+
+    private void onIkeLocked(byte[] m, List<Runnable> actions) {
         Ike.Rx x = ike.open(m);
         if (x == null) return;
         lastIkeRx = System.currentTimeMillis();
@@ -629,16 +671,18 @@ final class Tunnel {
                         Crypto.put32(db, 4, oe.spiIn());      // RFC 7296 §1.4.1: SPI of inbound channel
                         byte[] del = Crypto.cat(new byte[4], ike.seal(Ike.INFO, false, ike.nextId(),
                                 Collections.singletonList(new Ike.Pl(Ike.DELETE, db))));
-                        sendQuiet(del, natPort);
+                        actions.add(() -> sendQuiet(del, natPort));
                         if (l != null) l.d("rekey Child done: newSpiOut=" + ne.spiOut()
                                 + " oldSpiOut=" + oe.spiOut());
-                        ev.onRekey("Child rekey done: spi " + oe.spiOut() + " -> " + ne.spiOut());
+                        String event = "Child rekey done: spi " + oe.spiOut() + " -> " + ne.spiOut();
+                        actions.add(() -> ev.onRekey(event));
                     }
                     childRekeyAt = System.currentTimeMillis() + jitter(childLifetimeMs);
                     childRekeyFails = 0;
                 } else {
                     if (l != null) l.d("rekey Child failed: " + ike.error);
-                    ev.onRekey("Child rekey failed: " + ike.error);
+                    String event = "Child rekey failed: " + ike.error;
+                    actions.add(() -> ev.onRekey(event));
                     ike.abortChildRekey();
                     childRekeyAt = System.currentTimeMillis() + (ike.childMode() != mode0 && childRekeyFails++ < 4 ? 100 : 30_000L << Math.min(childRekeyFails++, 4));
                 }
@@ -652,13 +696,14 @@ final class Tunnel {
                     byte[] del = Crypto.cat(new byte[4], ike.seal(Ike.INFO, false, ike.nextId(),
                             Collections.singletonList(new Ike.Pl(Ike.DELETE, db))));
                     ike.installRekeyedKeys(ikem, true);
-                    sendQuiet(del, natPort);
+                    actions.add(() -> sendQuiet(del, natPort));
                     if (l != null) l.d("IKE rekey done: DELETE old SA sent, nextId=0");
-                    ev.onRekey("IKE rekey done");
+                    actions.add(() -> ev.onRekey("IKE rekey done"));
                     ikeRekeyAt = System.currentTimeMillis() + jitter(ikeLifetimeMs);
                 } else {
                     if (l != null) l.d("IKE rekey failed: " + ike.error);
-                    ev.onRekey("IKE rekey failed: " + ike.error);
+                    String event = "IKE rekey failed: " + ike.error;
+                    actions.add(() -> ev.onRekey(event));
                     ike.abortIkeRekey();
                     ikeRekeyAt = System.currentTimeMillis() + 30_000;
                 }
@@ -677,23 +722,27 @@ final class Tunnel {
             // ===== Inbound IKE SA rekey =====
             if (ike.ikeRekeyPending()) {
                 if (l != null) l.d("IKE rekey collision: keeping our IKE, rejecting incoming");
-                ev.onRekey("IKE rekey collision: keeping our IKE");
+                actions.add(() -> ev.onRekey("IKE rekey collision: keeping our IKE"));
                 List<Ike.Pl> no = Collections.singletonList(Ike.notify(Ike.N_NO_ADDITIONAL_SAS, new byte[0]));
-                sendQuietIke(ike.seal(Ike.CHILD, true, x.id, no));
+                byte[] response = ike.seal(Ike.CHILD, true, x.id, no);
+                actions.add(() -> sendQuietIke(response));
                 return;
             }
             Ike.IkeRekeyResp ir = ike.onIncomingIkeRekey(x);
             if (ir == null) {
                 if (l != null) l.d("incoming IKE rekey failed: " + ike.error);
-                ev.onRekey("incoming IKE rekey failed: " + ike.error);
+                String event = "incoming IKE rekey failed: " + ike.error;
+                actions.add(() -> ev.onRekey(event));
                 List<Ike.Pl> no = Collections.singletonList(Ike.notify(Ike.N_NO_ADDITIONAL_SAS, new byte[0]));
-                sendQuietIke(ike.seal(Ike.CHILD, true, x.id, no));
+                byte[] response = ike.seal(Ike.CHILD, true, x.id, no);
+                actions.add(() -> sendQuietIke(response));
                 return;
             }
-            sendQuietIke(ike.seal(Ike.CHILD, true, x.id, ir.pls));
+            byte[] response = ike.seal(Ike.CHILD, true, x.id, ir.pls);
+            actions.add(() -> sendQuietIke(response));
             ike.installRekeyedKeys(ir.material, false);
             if (l != null) l.d("incoming IKE rekey done (initiator flag now cleared), nextId=0");
-            ev.onRekey("IKE rekey done (responder)");
+            actions.add(() -> ev.onRekey("IKE rekey done (responder)"));
             ikeRekeyAt = System.currentTimeMillis() + jitter(ikeLifetimeMs);
             return;
         }
@@ -702,20 +751,24 @@ final class Tunnel {
             if (ike.childRekeyPending()) {
                 // Collision: our rekey is in flight. RFC 7296 §2.8.1 -- initiator wins, reject incoming.
                 if (l != null) l.d("rekey collision: keeping our CHILD, rejecting incoming");
-                ev.onRekey("rekey collision: keeping our CHILD");
+                actions.add(() -> ev.onRekey("rekey collision: keeping our CHILD"));
                 List<Ike.Pl> no = Collections.singletonList(Ike.notify(Ike.N_NO_ADDITIONAL_SAS, new byte[0]));
-                sendQuietIke(ike.seal(Ike.CHILD, true, x.id, no));
+                byte[] response = ike.seal(Ike.CHILD, true, x.id, no);
+                actions.add(() -> sendQuietIke(response));
                 return;
             }
             Ike.ChildRekeyResp rr = ike.onIncomingChildRekey(x);
             if (rr == null) {
                 if (l != null) l.d("incoming rekey failed: " + ike.error);
-                ev.onRekey("incoming rekey failed: " + ike.error);
+                String event = "incoming rekey failed: " + ike.error;
+                actions.add(() -> ev.onRekey(event));
                 List<Ike.Pl> no = Collections.singletonList(Ike.notify(Ike.N_NO_ADDITIONAL_SAS, new byte[0]));
-                sendQuietIke(ike.seal(Ike.CHILD, true, x.id, no));
+                byte[] response = ike.seal(Ike.CHILD, true, x.id, no);
+                actions.add(() -> sendQuietIke(response));
                 return;
             }
-            sendQuietIke(ike.seal(Ike.CHILD, true, x.id, rr.pls));
+            byte[] response = ike.seal(Ike.CHILD, true, x.id, rr.pls);
+            actions.add(() -> sendQuietIke(response));
             Esp oe = esp;
             esp = rr.esp;
             if (oe != null) {
@@ -723,7 +776,8 @@ final class Tunnel {
                 espOldAt = System.currentTimeMillis();
                 if (l != null) l.d("incoming rekey done: newSpiIn=" + rr.esp.spiIn()
                         + " oldSpiIn=" + oe.spiIn());
-                ev.onRekey("Child rekey done (responder): spi " + oe.spiIn() + " -> " + rr.esp.spiIn());
+                String event = "Child rekey done (responder): spi " + oe.spiIn() + " -> " + rr.esp.spiIn();
+                actions.add(() -> ev.onRekey(event));
             }
             return;
         }
@@ -751,8 +805,9 @@ final class Tunnel {
         }
         if (x.pl.isEmpty())
             srvDpd++;                    // empty INFORMATIONAL from server = server DPD
-        sendQuietIke(ike.seal(Ike.INFO, true, x.id, reply));
-        if (gone) lost("server closed the tunnel");
+        byte[] response = ike.seal(Ike.INFO, true, x.id, reply);
+        actions.add(() -> sendQuietIke(response));
+        if (gone) actions.add(() -> lost("server closed the tunnel"));
     }
 
     /**
@@ -788,6 +843,7 @@ final class Tunnel {
                         l.d("resume after " + (now - prevTick) / 1000 + "s (strict=" + strict + ")");
                     sendQuiet(new byte[]{(byte) 0xFF}, natPort); // force NAT traversal refresh post-sleep
                     lastRx = Math.min(lastRx, now - dpdMs);   // start DPD immediately
+                    healSeries.reset();
                     if (graceUntil <= now) graceUntil = now + graceMs;
                     dpdNow = true;
                     wdRx = rxEsp;
@@ -878,6 +934,7 @@ final class Tunnel {
 
                 // ================= NETWORK: if offline, wait =================
                 if (!online) {
+                    healSeries.reset();
                     lastRx = now;
                     dpdNow = true;
                     pinged = false;
@@ -914,7 +971,12 @@ final class Tunnel {
                         if (heal("ESP path dead (ping loss)") == HealResult.CLOSED) return;
                     }
                     byte[] ip = echo(++seq);
-                    sendQuiet(esp.wrap(ip, ip.length), natPort);
+                    byte[] pkt = esp.wrap(ip, ip.length);
+                    if (pkt == null) {
+                        lost("ESP sequence exhausted");
+                        return;
+                    }
+                    sendQuiet(pkt, natPort);
                     pinged = true;
                     lastPing = now;
                 }
@@ -932,65 +994,72 @@ final class Tunnel {
                     }
                 }
 
-                if (dpdReq == null && idle >= dpdMs && now - dpdSentAt >= dpdMs) {
-                    dpdNow = false;
-                    dpdId = ike.nextId();
-                    dpdSentAt = now;
-                    dpdReq = Crypto.cat(new byte[4], ike.seal(Ike.INFO, false, dpdId, new ArrayList<>()));
-                    lastDpd = 0;
-                }
+                List<Runnable> actions = new ArrayList<>();
+                synchronized (ikeLock) {
+                    if (dpdReq == null && idle >= dpdMs && now - dpdSentAt >= dpdMs) {
+                        dpdNow = false;
+                        dpdId = ike.nextId();
+                        dpdSentAt = now;
+                        dpdReq = Crypto.cat(new byte[4], ike.seal(Ike.INFO, false, dpdId, new ArrayList<>()));
+                        lastDpd = 0;
+                    }
 
-                byte[] d = dpdReq;
-                if (d != null && (dpdNow || now - lastDpd >= Math.max(100, dpdMs / 6))) {
-                    dpdNow = false;
-                    sendQuiet(d, natPort);
-                    lastDpd = now;
-                }
+                    byte[] d = dpdReq;
+                    if (d != null && (dpdNow || now - lastDpd >= Math.max(100, dpdMs / 6))) {
+                        dpdNow = false;
+                        actions.add(() -> sendQuiet(d, natPort));
+                        lastDpd = now;
+                    }
 
-                // ===== Child SA rekey (RFC 7296 §2.8.2) =====
-                if (childRekeyAt > 0 && now >= childRekeyAt && up && online && !ike.childRekeyPending()) {
-                    Esp cur = esp;
-                    List<Ike.Pl> pls = cur == null ? null : ike.rekeyChildPl(cur.spiIn());
-                    if (pls != null) {
-                        int rid = ike.childRekeyId();
-                        byte[] req = Crypto.cat(new byte[4], ike.seal(Ike.CHILD, false, rid, pls));
-                        sendQuiet(req, natPort);
-                        childRekeySentAt = now;
-                        childRekeyAt = 0;
+                    // ===== Child SA rekey (RFC 7296 §2.8.2) =====
+                    if (childRekeyAt > 0 && now >= childRekeyAt && up && online && !ike.childRekeyPending()) {
+                        Esp cur = esp;
+                        List<Ike.Pl> pls = cur == null ? null : ike.rekeyChildPl(cur.spiIn());
+                        if (pls != null) {
+                            int rid = ike.childRekeyId();
+                            byte[] req = Crypto.cat(new byte[4], ike.seal(Ike.CHILD, false, rid, pls));
+                            actions.add(() -> sendQuiet(req, natPort));
+                            childRekeySentAt = now;
+                            childRekeyAt = 0;
+                            Log l = log;
+                            if (l != null) l.d("rekey Child: sent id=" + rid);
+                            String event = "Child rekey initiated: id=" + rid;
+                            actions.add(() -> ev.onRekey(event));
+                        }
+                    }
+                    if (ike.childRekeyPending() && now - childRekeySentAt > CHILD_REKEY_TIMEOUT_MS) {
+                        ike.abortChildRekey();
+                        childRekeyAt = now + 30_000;
                         Log l = log;
-                        if (l != null) l.d("rekey Child: sent id=" + rid);
-                        ev.onRekey("Child rekey initiated: id=" + rid);
+                        if (l != null) l.d("rekey Child: no response, retry in 30s");
                     }
-                }
-                if (ike.childRekeyPending() && now - childRekeySentAt > CHILD_REKEY_TIMEOUT_MS) {
-                    ike.abortChildRekey();
-                    childRekeyAt = now + 30_000;
+                    if (espOld != null && now - espOldAt > ESP_OLD_KEEP_MS) {
+                        espOld = null;
+                    }
                     Log l = log;
-                    if (l != null) l.d("rekey Child: no response, retry in 30s");
-                }
-                if (espOld != null && now - espOldAt > ESP_OLD_KEEP_MS) {
-                    espOld = null;
-                }
-                Log l = log;
-                // ===== IKE SA rekey (RFC 7296 §2.8). No overlap with Child rekey =====
-                if (ikeRekeyAt > 0 && now >= ikeRekeyAt && up && online
-                        && !ike.ikeRekeyPending() && !ike.childRekeyPending()) {
-                    List<Ike.Pl> pls = ike.rekeyIkePl();
-                    if (pls != null) {
-                        int rid = ike.ikeRekeyId();
-                        byte[] req = Crypto.cat(new byte[4], ike.seal(Ike.CHILD, false, rid, pls));
-                        sendQuiet(req, natPort);
-                        ikeRekeySentAt = now;
-                        ikeRekeyAt = 0;
-                        if (l != null) l.d("IKE rekey: sent id=" + rid);
-                        ev.onRekey("IKE rekey initiated: id=" + rid);
+                    // ===== IKE SA rekey (RFC 7296 §2.8). No overlap with Child rekey =====
+                    if (ikeRekeyAt > 0 && now >= ikeRekeyAt && up && online
+                            && !ike.ikeRekeyPending() && !ike.childRekeyPending()) {
+                        List<Ike.Pl> pls = ike.rekeyIkePl();
+                        if (pls != null) {
+                            int rid = ike.ikeRekeyId();
+                            byte[] req = Crypto.cat(new byte[4], ike.seal(Ike.CHILD, false, rid, pls));
+                            actions.add(() -> sendQuiet(req, natPort));
+                            ikeRekeySentAt = now;
+                            ikeRekeyAt = 0;
+                            if (l != null) l.d("IKE rekey: sent id=" + rid);
+                            String event = "IKE rekey initiated: id=" + rid;
+                            actions.add(() -> ev.onRekey(event));
+                        }
                     }
+                    if (ike.ikeRekeyPending() && now - ikeRekeySentAt > IKE_REKEY_TIMEOUT_MS) {
+                        ike.abortIkeRekey();
+                        ikeRekeyAt = now + 30_000;
+                        if (l != null) l.d("IKE rekey: no response, retry in 30s");
+                    }
+                    ikeActions.addAll(actions);
                 }
-                if (ike.ikeRekeyPending() && now - ikeRekeySentAt > IKE_REKEY_TIMEOUT_MS) {
-                    ike.abortIkeRekey();
-                    ikeRekeyAt = now + 30_000;
-                    if (l != null) l.d("IKE rekey: no response, retry in 30s");
-                }
+                drainIkeActions();
             }
         } catch (InterruptedException e) {
             // closed externally
@@ -1008,6 +1077,7 @@ final class Tunnel {
         if (a == null || now - lastProbe < PROBE_GAP_MS || !probing.compareAndSet(false, true))
             return;
         lastProbe = now;
+        int expectedSeries = healSeries.series();
         daemon(() -> {
             DatagramSocket ps = null;
             try {
@@ -1021,7 +1091,9 @@ final class Tunnel {
                 DatagramPacket rp = new DatagramPacket(buf, buf.length);
                 ps.receive(rp);
                 long t = System.currentTimeMillis();
-                if (rp.getLength() >= 28 && srv.equals(rp.getAddress()) && healTries > 0 && !closed.get()
+                if (rp.getLength() >= 28 && srv.equals(rp.getAddress()) && !closed.get()
+                        && migLatch == null
+                        && healSeries.elapsed(expectedSeries, t) >= PROBE_SERIES_MIN_MS
                         && t - lastEspRx > deadMs) {
                     Log l = log;
                     if (l != null)
@@ -1049,31 +1121,38 @@ final class Tunnel {
 
     private HealResult heal(String why) {
         long now = System.currentTimeMillis();
-        int n = ++healTries;
-        if (n == 1) healSince = now;
         Log l = log;
         long giveUp = (ike != null && ike.mobike) ? HEAL_GIVE_UP_MS : HEAL_GIVE_UP_PLAIN_MS;
-        if (now - lastEspRx >= giveUp) {
+
+        if (migLatch != null) return HealResult.BUSY;
+
+        healSeries.normalize(now, HEAL_SERIES_STALE_MS);
+        int cur = healSeries.series();
+        if (healSeries.isExpired(cur, now, HEAL_SERIES_STALE_MS, giveUp)) {
             if (l != null)
-                l.d(why + ": no ESP for " + (now - lastEspRx) / 1000 + "s: reconnect");
+                l.d(why + ": heal series ran " + healSeries.elapsed(cur, now) / 1000
+                        + "s without ESP (idleEsp " + (now - lastEspRx) / 1000 + "s): reconnect");
             lost(why);
             return HealResult.CLOSED;
         }
-        if (n > 1 && now - lastHealAct < HEAL_MIN_GAP_MS) {
+
+        int n = healSeries.register(now, HEAL_MIN_GAP_MS, HEAL_SERIES_STALE_MS);
+        if (n == 0) {
             if (l != null) l.d(why + ": heal throttled (last attempt "
-                    + (now - lastHealAct) + "ms ago)");
-            healTries--;
+                    + healSeries.lastAttemptAge(now) + "ms ago)");
             return HealResult.THROTTLED;
         }
-        lastHealAct = now;
         if (n > 1) probePath(why);
         if (ike != null && ike.mobike) {
-            if (migLatch != null) return HealResult.BUSY;                 // migrate in progress
             if (l != null) l.d(why + ": trying MOBIKE refresh (heal #" + n + ")");
             pathHeal(why);
+            int expectedSeries = healSeries.series();
             migrate(ok -> {
                 if (l != null) l.d(why + ": MOBIKE refresh result ok=" + ok);
-                if (!ok && System.currentTimeMillis() - healSince >= HEAL_GIVE_UP_MS) {
+                if (!ok && healSeries.isExpired(expectedSeries,
+                        System.currentTimeMillis(),
+                        HEAL_SERIES_STALE_MS,
+                        HEAL_GIVE_UP_MS)) {
                     lost(why + ": MOBIKE refresh failed");
                 }
             });
@@ -1118,12 +1197,17 @@ final class Tunnel {
                     if (pend != null && i % 10 == 0) sendQuiet(pend, natPort);
                     Thread.sleep(50);
                 }
-                migId = ike.nextId();
-                migLatch = l;
-                byte[] req = Crypto.cat(new byte[4],
-                        ike.seal(Ike.INFO, false, migId, ike.mobikeUpdate(srv.getAddress(), natPort)));
+                byte[] req;
+                synchronized (ikeLock) {
+                    migId = ike.nextId();
+                    migLatch = l;
+                    req = Crypto.cat(new byte[4],
+                            ike.seal(Ike.INFO, false, migId, ike.mobikeUpdate(srv.getAddress(), natPort)));
+                    ikeActions.add(() -> sendQuiet(req, natPort));
+                }
+                drainIkeActions();
                 for (int i = 0; i < 5 && !closed.get(); i++) {
-                    sendQuiet(req, natPort);
+                    if (i > 0) sendQuiet(req, natPort);
                     if (l.await(2000, TimeUnit.MILLISECONDS)) {
                         lastRx = System.currentTimeMillis();
                         dpdReq = null;
@@ -1198,14 +1282,17 @@ final class Tunnel {
      */
     private void sendDelete() {
         Ike k = ike;
-        if (k == null || !(up || k.esp != null || k.curId > 0)) return;
+        if (k == null) return;
         List<byte[]> msgs = new ArrayList<>();
         try {
-            List<Ike.Pl> del = Collections.singletonList(new Ike.Pl(Ike.DELETE, new byte[]{1, 0, 0, 0}));
-            int lo = k.ackFloor(), hi = k.nextId();
-            if (hi - lo > 7) lo = hi - 7;
-            for (int id = lo; id <= hi; id++) {
-                msgs.add(Crypto.cat(new byte[4], k.seal(Ike.INFO, false, id, del)));
+            synchronized (ikeLock) {
+                if (!(up || k.esp != null || k.curId > 0)) return;
+                List<Ike.Pl> del = Collections.singletonList(new Ike.Pl(Ike.DELETE, new byte[]{1, 0, 0, 0}));
+                int lo = k.ackFloor(), hi = k.nextId();
+                if (hi - lo > 7) lo = hi - 7;
+                for (int id = lo; id <= hi; id++) {
+                    msgs.add(Crypto.cat(new byte[4], k.seal(Ike.INFO, false, id, del)));
+                }
             }
         } catch (RuntimeException e) {
             return;
@@ -1241,8 +1328,12 @@ final class Tunnel {
         for (Thread t : new Thread[]{main, rx, tx, kp}) {
             if (t != null && t != Thread.currentThread()) t.interrupt();
         }
-        if (retry) ev.onReconnecting(reason);
-        else ev.onDown(reason);
+        if (retry) {
+            PathEvents p = pathEvents;
+            if (p != null) p.dropped(reason);
+        } else {
+            ev.onDown(Vpn.DOWN_FAILED, reason);
+        }
     }
 
     /**
@@ -1266,6 +1357,9 @@ final class Tunnel {
         void heal(String why);
 
         void silence(String why);
+
+        /** A supervised tunnel that was up is lost; why is for logs only. */
+        void dropped(String why);
     }
 }
 

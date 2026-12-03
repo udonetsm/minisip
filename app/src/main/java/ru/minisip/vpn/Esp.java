@@ -9,6 +9,7 @@ final class Esp {
 
     private static final int HEAD = 8;        // SPI + sequence number
     private static final int IPV4 = 4;        // Next Header for IPv4-in-ESP
+    private static final int DUMMY = 59;      // Next Header for dummy packets (RFC 4303 section 2.6)
 
     private final Crypto.Box out, in;
     private final long spiOut, spiIn;
@@ -46,9 +47,10 @@ final class Esp {
     }
 
     /**
-     * Wraps IP packet b[0..n) into ESP packet.
+     * Wraps IP packet b[0..n) into ESP packet. Returns null when sequence numbers are exhausted.
      */
     synchronized byte[] wrap(byte[] b, int n) {
+        if (seq >= 0xFFFFFFFFL) return null;   // sequence number must not cycle (RFC 4303 section 3.3.3)
         int pad = (block - (n + 2) % block) % block;
         byte[] plain = new byte[n + pad + 2];
         System.arraycopy(b, 0, plain, 0, n);
@@ -65,7 +67,7 @@ final class Esp {
      * Unwraps ESP packet into IP packet. Returns null if invalid SPI, replay, or authentication error.
      */
     byte[] unwrap(byte[] p, int n) {
-        if (n < HEAD + out.overhead()) {
+        if (n < HEAD + in.overhead()) {
             dropFmt++;
             return null;
         }
@@ -84,12 +86,26 @@ final class Esp {
             return null;
         }
         accept(s);                                    // accept sequence number only after ICV verification
+        if (plain[plain.length - 1] == DUMMY) return null;   // discard silently, not an error
         int pad = plain[plain.length - 2] & 0xff;
         if (plain[plain.length - 1] != IPV4 || pad + 2 > plain.length) {
             dropFmt++;
             return null;
         }
-        return Arrays.copyOf(plain, plain.length - 2 - pad);
+        int len = plain.length - 2 - pad;             // payload length without ESP trailer
+        for (int i = 0; i < pad; i++) {
+            if ((plain[len + i] & 0xff) != i + 1) {   // padding must be 1, 2, 3... (RFC 4303 section 2.4)
+                dropFmt++;
+                return null;
+            }
+        }
+        // inner IPv4 Total Length cuts off TFC padding (RFC 4303 section 2.7)
+        int total = len >= 20 && (plain[0] & 0xf0) == 0x40 ? Crypto.u16(plain, 2) : 0;
+        if (total < 20 || total > len) {
+            dropFmt++;
+            return null;
+        }
+        return Arrays.copyOf(plain, total);
     }
 
     private boolean replayed(long s) {

@@ -20,7 +20,7 @@ final class VpnSessionImpl implements VpnSession {
     private int attempts;
     private String iface = "tun0";
     private String status = "🔴 VPN: disconnected";
-    private volatile String reason = "";
+    private int reconCode = Vpn.RECON_RETRY;
 
     /** While VPN is connected, periodically updates the status string every 2 seconds. */
     private final Runnable statusTick = new Runnable() {
@@ -111,7 +111,7 @@ final class VpnSessionImpl implements VpnSession {
     @Override
     public void showError(String error) {
         attempts = 0;
-        status = error.startsWith("🔴") || error.startsWith("🟡") || error.startsWith("🟢") ? error : "🔴 " + error;
+        status = "🔴 " + error;
         events.onChanged();
     }
 
@@ -136,7 +136,7 @@ final class VpnSessionImpl implements VpnSession {
     }
 
     @Override
-    public void onReconnecting(String cause, int attempt) {
+    public void onReconnecting(int code, int attempt) {
         main.post(() -> {
             if (!up) return;
             boolean newCycle = attempts == 0;             // new reconnection cycle
@@ -144,7 +144,7 @@ final class VpnSessionImpl implements VpnSession {
             if (newCycle) {
                 stats.countReconnect();
             }
-            reason = cause == null ? "" : cause;
+            reconCode = code;
             status = reconStatus();
             events.onTunnelReconnecting();
             events.onChanged();
@@ -152,24 +152,21 @@ final class VpnSessionImpl implements VpnSession {
     }
 
     @Override
-    public void onDown(String cause) {
+    public void onDown(int code, String text) {
         main.post(() -> {
             attempts = 0;                    // reset counter to 0 on VPN disconnect
-            boolean isManual = cause != null && (cause.toLowerCase().contains("disconnected") || cause.toLowerCase().contains("user"));
-            if (isManual) {
+            if (code == Vpn.DOWN_USER) {
                 stats.reset();
             }
-            boolean isTakeover = cause != null &&
-                    (cause.toLowerCase().contains("taken over") || cause.toLowerCase().contains("another vpn"));
 
-            if (isTakeover) {
+            if (code == Vpn.DOWN_REVOKED) {
                 events.onTakeoverStarted();
-                markDown(cause);
+                markDown(text);
                 vpn.disconnect();
                 events.onTakeoverFinished();
             } else {
                 boolean wasUp = up;
-                markDown(cause);
+                markDown(text);
                 events.onTunnelDown(wasUp);
             }
             events.onChanged();
@@ -199,10 +196,10 @@ final class VpnSessionImpl implements VpnSession {
         });
     }
 
-    private void markDown(String cause) {
+    private void markDown(String text) {
         up = false;
         connecting = false;
-        status = "🔴 VPN: disconnected (" + cause + ")";
+        status = "🔴 VPN: disconnected (" + text + ")";
     }
 
     private String connectedStatus() {
@@ -210,6 +207,6 @@ final class VpnSessionImpl implements VpnSession {
     }
 
     private String reconStatus() {
-        return stats.reconnectingStatus(attempts, reason, vpn.extraStats());
+        return stats.reconnectingStatus(attempts, reconCode, vpn.extraStats());
     }
 }

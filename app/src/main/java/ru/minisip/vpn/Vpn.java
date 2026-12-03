@@ -11,6 +11,18 @@ import ru.minisip.log.LogSink;
  */
 public interface Vpn {
 
+    // Local reason codes. Negative: no overlap with 16-bit IKEv2 Notify types (RFC 7296 §3.10).
+    /** Down code: disconnect() was called. */
+    int DOWN_USER = -1;
+    /** Down code: the system revoked our VPN. */
+    int DOWN_REVOKED = -2;
+    /** Down code: permanent failure. */
+    int DOWN_FAILED = -3;
+    /** Reconnect code: no usable network, waiting for it. */
+    int RECON_NO_NETWORK = -4;
+    /** Reconnect code: any other reconnection. */
+    int RECON_RETRY = -5;
+
     static Vpn create(Context ctx) {
         return new VpnImpl(ctx);
     }
@@ -97,20 +109,17 @@ public interface Vpn {
         }
 
         /**
-         * Туннель не поднялся или упал; reason — причина для пользователя.
+         * The tunnel failed to come up or went down. code is one of DOWN_*;
+         * text is for display and logs only, never branch on it.
          */
-        default void onDown(String reason) {
+        default void onDown(int code, String text) {
         }
 
         /**
-         * Поднятый туннель оборвался (нет ответа на ping, смена сети), другого VPN в системе нет:
-         * идёт переподключение. attempt — номер текущей попытки (1, 2, ...).
+         * Reconnection is in progress. code is one of RECON_*;
+         * attempt is the current attempt number (1, 2, ...).
          */
-        default void onReconnecting(String reason, int attempt) {
-        }
-
-        default void onReconnecting(String reason) {
-            onReconnecting(reason, 1);
+        default void onReconnecting(int code, int attempt) {
         }
 
         default void onPingLoss(int lostCount) {

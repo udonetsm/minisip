@@ -18,6 +18,6 @@ public interface VpnStats {
     /** extra may be null or empty. */
     String connectedStatus(String iface, String extra);
 
-    /** extra may be null or empty. */
-    String reconnectingStatus(int attempt, String reason, String extra);
+    /** code is one of Vpn.RECON_*; extra may be null or empty. */
+    String reconnectingStatus(int attempt, int code, String extra);
 }

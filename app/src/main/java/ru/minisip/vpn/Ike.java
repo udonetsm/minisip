@@ -895,7 +895,7 @@ final class Ike {
                 ke = Arrays.copyOfRange(p.body, 4, p.body.length);
             }
         }
-        if (sa == null || nrNew == null || (childPfs && ke == null) || sa.spi.length != 4
+        if (sa == null || nrNew == null || (childPfs && ke == null) || sa.spi.length != 4 || sa.esn > 0
                 || !sa.suite.supported(false) || (sa.dh > 0 && (!childPfs || sa.dh != childRekeyDh.id))) {
             error = "bad CREATE_CHILD_SA reply (Child rekey)";
             return null;

@@ -333,7 +333,7 @@ public final class App extends Application {
     void vpnDenied(int page) {
         if (!allowed(page)) return;
         pageOwner.claim(page);
-        session.showError("🔴 VPN: permission denied");
+        session.showError("VPN: permission denied");
     }
 
     void vpnError(int page, String error) {
