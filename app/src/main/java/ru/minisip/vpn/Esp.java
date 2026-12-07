@@ -1,35 +1,52 @@
 package ru.minisip.vpn;
 
-import java.util.Arrays;
+import java.util.concurrent.locks.ReadWriteLock;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 /**
- * ESP in tunnel mode for IPv4 (RFC 4303): wraps and unwraps IP packets.
+ * ESP in tunnel mode for IPv4 (RFC 4303): a thin owner of the Rust SA pair (crate esp-jni).
  */
 final class Esp {
 
-    private static final int HEAD = 8;        // SPI + sequence number
-    private static final int IPV4 = 4;        // Next Header for IPv4-in-ESP
-    private static final int DUMMY = 59;      // Next Header for dummy packets (RFC 4303 section 2.6)
-
-    private final Crypto.Box out, in;
-    private final long spiOut, spiIn;
-    private final int block;
-    // inbound packet drop diagnostics
-    volatile int dropSpi, dropReplay, dropIcv, dropFmt;
-    private long seq;                         // last transmitted sequence number
-    private long top;                         // highest received sequence number
-    private long window;                      // bit i = received packet (top - i)
-
-    Esp(Crypto.Suite s, Crypto.Box out, Crypto.Box in, long spiOut, long spiIn) {
-        this.out = out;
-        this.in = in;
-        this.spiOut = spiOut;
-        this.spiIn = spiIn;
-        this.block = s.block();
+    static {
+        System.loadLibrary("esp_jni");
     }
 
+    private final long spiOut, spiIn;
+    // wrap/unwrap share the lock, close is exclusive: the handle is never used after free
+    private final ReadWriteLock lock = new ReentrantReadWriteLock();
+    private long handle;                      // 0 after close
+    private String lastDrops = "";
+
+    /**
+     * Keying material of one direction is the encryption key, then the integrity key
+     * (RFC 7296 section 2.17).
+     */
+    Esp(Crypto.Suite s, byte[] keymatOut, byte[] keymatIn, long spiOut, long spiIn) {
+        this.spiOut = spiOut;
+        this.spiIn = spiIn;
+        this.handle = nativeNew(s.encr, s.bits, s.integ, keymatOut, keymatIn, spiOut, spiIn);
+        if (handle == 0) throw new IllegalStateException("cannot create ESP SA");
+    }
+
+    private static native long nativeNew(int encr, int bits, int integ, byte[] keymatOut,
+                                         byte[] keymatIn, long spiOut, long spiIn);
+
+    private static native byte[] nativeWrap(long handle, byte[] ip, int n);
+
+    private static native byte[] nativeUnwrap(long handle, byte[] packet, int n);
+
+    private static native String nativeDrops(long handle);
+
+    private static native void nativeClose(long handle);
+
     String drops() {
-        return "dropSpi=" + dropSpi + " dropReplay=" + dropReplay + " dropIcv=" + dropIcv + " dropFmt=" + dropFmt;
+        lock.readLock().lock();
+        try {
+            return handle == 0 ? lastDrops : nativeDrops(handle);
+        } finally {
+            lock.readLock().unlock();
+        }
     }
 
     /**
@@ -47,82 +64,43 @@ final class Esp {
     }
 
     /**
-     * Wraps IP packet b[0..n) into ESP packet. Returns null when sequence numbers are exhausted.
+     * Wraps IP packet b[0..n) into ESP packet. Returns null when sequence numbers are exhausted
+     * or the SA is closed.
      */
-    synchronized byte[] wrap(byte[] b, int n) {
-        if (seq >= 0xFFFFFFFFL) return null;   // sequence number must not cycle (RFC 4303 section 3.3.3)
-        int pad = (block - (n + 2) % block) % block;
-        byte[] plain = new byte[n + pad + 2];
-        System.arraycopy(b, 0, plain, 0, n);
-        for (int i = 0; i < pad; i++) plain[n + i] = (byte) (i + 1);   // 1, 2, 3... per RFC 4303
-        plain[n + pad] = (byte) pad;
-        plain[n + pad + 1] = IPV4;
-        byte[] head = new byte[HEAD];
-        Crypto.put32(head, 0, spiOut);
-        Crypto.put32(head, 4, ++seq);
-        return out.seal(head, plain);
+    byte[] wrap(byte[] b, int n) {
+        lock.readLock().lock();
+        try {
+            return handle == 0 ? null : nativeWrap(handle, b, n);
+        } finally {
+            lock.readLock().unlock();
+        }
     }
 
     /**
-     * Unwraps ESP packet into IP packet. Returns null if invalid SPI, replay, or authentication error.
+     * Unwraps ESP packet into IP packet. Returns null if invalid SPI, replay, authentication
+     * error or the SA is closed.
      */
     byte[] unwrap(byte[] p, int n) {
-        if (n < HEAD + in.overhead()) {
-            dropFmt++;
-            return null;
+        lock.readLock().lock();
+        try {
+            return handle == 0 ? null : nativeUnwrap(handle, p, n);
+        } finally {
+            lock.readLock().unlock();
         }
-        if (Crypto.u32(p, 0) != spiIn) {
-            dropSpi++;
-            return null;
-        }
-        long s = Crypto.u32(p, 4);
-        if (replayed(s)) {
-            dropReplay++;
-            return null;
-        }   // drop replayed packet before decryption
-        byte[] plain = in.open(Arrays.copyOf(p, n), HEAD);
-        if (plain == null || plain.length < 2) {
-            dropIcv++;
-            return null;
-        }
-        accept(s);                                    // accept sequence number only after ICV verification
-        if (plain[plain.length - 1] == DUMMY) return null;   // discard silently, not an error
-        int pad = plain[plain.length - 2] & 0xff;
-        if (plain[plain.length - 1] != IPV4 || pad + 2 > plain.length) {
-            dropFmt++;
-            return null;
-        }
-        int len = plain.length - 2 - pad;             // payload length without ESP trailer
-        for (int i = 0; i < pad; i++) {
-            if ((plain[len + i] & 0xff) != i + 1) {   // padding must be 1, 2, 3... (RFC 4303 section 2.4)
-                dropFmt++;
-                return null;
-            }
-        }
-        // inner IPv4 Total Length cuts off TFC padding (RFC 4303 section 2.7)
-        int total = len >= 20 && (plain[0] & 0xf0) == 0x40 ? Crypto.u16(plain, 2) : 0;
-        if (total < 20 || total > len) {
-            dropFmt++;
-            return null;
-        }
-        return Arrays.copyOf(plain, total);
     }
 
-    private boolean replayed(long s) {
-        if (s == 0) return true;
-        if (s > top) return false;
-        long d = top - s;
-        return d >= 64 || (window >>> d & 1) != 0;
-    }
-
-    private void accept(long s) {
-        if (s > top) {
-            long shift = s - top;
-            window = shift >= 64 ? 0 : window << shift;
-            window |= 1;
-            top = s;
-        } else {
-            window |= 1L << (top - s);
+    /**
+     * Frees the Rust memory; safe to call more than once.
+     */
+    void close() {
+        lock.writeLock().lock();
+        try {
+            if (handle == 0) return;
+            lastDrops = nativeDrops(handle);
+            nativeClose(handle);
+            handle = 0;
+        } finally {
+            lock.writeLock().unlock();
         }
     }
 }

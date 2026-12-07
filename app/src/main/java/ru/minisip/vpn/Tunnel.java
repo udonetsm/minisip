@@ -221,6 +221,10 @@ final class Tunnel {
         return (int) (~s & 0xffff);
     }
 
+    private static void close(Esp e) {
+        if (e != null) e.close();
+    }
+
     private void pathHeal(String why) {
         PathEvents p = pathEvents;
         if (p != null) p.heal(why);
@@ -661,6 +665,7 @@ final class Tunnel {
                     Esp oe = esp;
                     esp = ne;
                     if (oe != null) {
+                        close(espOld);
                         espOld = oe;
                         espOldAt = System.currentTimeMillis();
                         byte[] db = new byte[8];
@@ -772,6 +777,7 @@ final class Tunnel {
             Esp oe = esp;
             esp = rr.esp;
             if (oe != null) {
+                close(espOld);
                 espOld = oe;
                 espOldAt = System.currentTimeMillis();
                 if (l != null) l.d("incoming rekey done: newSpiIn=" + rr.esp.spiIn()
@@ -1034,6 +1040,7 @@ final class Tunnel {
                         if (l != null) l.d("rekey Child: no response, retry in 30s");
                     }
                     if (espOld != null && now - espOldAt > ESP_OLD_KEEP_MS) {
+                        close(espOld);
                         espOld = null;
                     }
                     Log l = log;
@@ -1325,6 +1332,11 @@ final class Tunnel {
         DatagramSocket s = sock;
         if (s != null) s.close();
         tun.close();
+        // free the Rust SAs; closed is already set, so a null from wrap is harmless
+        close(esp);
+        close(espOld);
+        Ike k = ike;
+        if (k != null) close(k.esp);
         for (Thread t : new Thread[]{main, rx, tx, kp}) {
             if (t != null && t != Thread.currentThread()) t.interrupt();
         }

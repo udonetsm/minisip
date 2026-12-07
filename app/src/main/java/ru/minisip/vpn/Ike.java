@@ -785,17 +785,11 @@ final class Ike {
         if (rt.length() == 0) return "server offered no routes";
         routes = rt.toString();
         Crypto.Suite c = sa.suite;
-        int e = c.encKeyLen(), i = c.integKeyLen();
-        byte[] k = suite.prfPlus(skD, cat(ni, nr), 2 * (e + i));
-        // RFC 7296 section 2.17: KEYMAT = prf+(SK_d, Ni | Nr)
-        Crypto.Box out = new Crypto.Box(c,
-                Arrays.copyOfRange(k, 0, e),
-                Arrays.copyOfRange(k, e, e + i));
-        Crypto.Box in = new Crypto.Box(c,
-                Arrays.copyOfRange(k, e + i, 2 * e + i),
-                Arrays.copyOfRange(k, 2 * e + i, 2 * (e + i)));
+        int n = c.encKeyLen() + c.integKeyLen();
+        // RFC 7296 section 2.17: KEYMAT = prf+(SK_d, Ni | Nr), initiator-to-responder first
+        byte[] k = suite.prfPlus(skD, cat(ni, nr), 2 * n);
         spiOut = u32(sa.spi, 0);
-        esp = new Esp(c, out, in, spiOut, spiIn);
+        esp = new Esp(c, Arrays.copyOfRange(k, 0, n), Arrays.copyOfRange(k, n, 2 * n), spiOut, spiIn);
         return null;
     }
 
@@ -908,19 +902,13 @@ final class Ike {
         childRekeySpiR = sa.spi;
         childRekeyNr = nrNew;
         Crypto.Suite c = sa.suite;
-        int e = c.encKeyLen(), i = c.integKeyLen();
+        int n = c.encKeyLen() + c.integKeyLen();
         // RFC 7296 §2.17: with PFS KEYMAT = prf+(SK_d, g^ir_new | Ni | Nr)
-        byte[] k = suite.prfPlus(skD, cat(g, childRekeyNi, childRekeyNr), 2 * (e + i));
-        Crypto.Box out = new Crypto.Box(c,
-                Arrays.copyOfRange(k, 0, e),
-                Arrays.copyOfRange(k, e, e + i));
-        Crypto.Box in = new Crypto.Box(c,
-                Arrays.copyOfRange(k, e + i, 2 * e + i),
-                Arrays.copyOfRange(k, 2 * e + i, 2 * (e + i)));
+        byte[] k = suite.prfPlus(skD, cat(g, childRekeyNi, childRekeyNr), 2 * n);
         long newSpiOut = u32(childRekeySpiR, 0);
         long newSpiIn = u32(childRekeySpiI, 0);
         childRekeyId = -1;
-        return new Esp(c, out, in, newSpiOut, newSpiIn);
+        return new Esp(c, Arrays.copyOfRange(k, 0, n), Arrays.copyOfRange(k, n, 2 * n), newSpiOut, newSpiIn);
     }
 
     /**
@@ -1157,17 +1145,13 @@ final class Ike {
         pls.add(new Pl(TSR, ts()));
         // RFC 7296 §2.17: with PFS KEYMAT = prf+(SK_d, g^ir_new | Ni | Nr).
         Crypto.Suite c = sa.suite;
-        int e = c.encKeyLen(), i = c.integKeyLen();
-        byte[] k = suite.prfPlus(skD, cat(g, ni, nr), 2 * (e + i));
-        Crypto.Box in = new Crypto.Box(c,
-                Arrays.copyOfRange(k, 0, e),
-                Arrays.copyOfRange(k, e, e + i));
-        Crypto.Box out = new Crypto.Box(c,
-                Arrays.copyOfRange(k, e + i, 2 * e + i),
-                Arrays.copyOfRange(k, 2 * e + i, 2 * (e + i)));
+        int n = c.encKeyLen() + c.integKeyLen();
+        byte[] k = suite.prfPlus(skD, cat(g, ni, nr), 2 * n);
         ChildRekeyResp resp = new ChildRekeyResp();
         resp.pls = pls;
-        resp.esp = new Esp(c, out, in, u32(sa.spi, 0), u32(spiNew, 0));
+        // we are the responder: the first half is inbound
+        resp.esp = new Esp(c, Arrays.copyOfRange(k, n, 2 * n), Arrays.copyOfRange(k, 0, n),
+                u32(sa.spi, 0), u32(spiNew, 0));
         return resp;
     }
 
