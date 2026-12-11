@@ -10,7 +10,7 @@ import ru.minisip.net.Udp;
 public interface Sip {
 
     static Sip create(Udp signalling, Media media) {
-        return new SipImpl(signalling, media);
+        return new SipCoreImpl(signalling, media);
     }
 
     void setListener(Listener l);

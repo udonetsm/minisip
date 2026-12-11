@@ -11,7 +11,6 @@ import java.net.SocketTimeoutException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collections;
 import java.util.List;
 import java.util.Queue;
 import java.util.concurrent.CountDownLatch;
@@ -57,6 +56,8 @@ final class Tunnel {
      * Таймаут ответа на наш CREATE_CHILD_SA (IKE SA rekey).
      */
     static final long IKE_REKEY_TIMEOUT_MS = 30_000;
+    /** How long a rekeyed IKE SA waits for its Delete to finish (RFC 7296 §2.8). */
+    static final long OLD_SA_KEEP_MS = 60_000;
     static final long PROBE_GAP_MS = 10_000;
     /**
      * How long a heal series may run without ESP returning (MOBIKE) before the tunnel is recreated.
@@ -163,7 +164,7 @@ final class Tunnel {
     private volatile String iface;
     private byte[] pingSrc, pingDst;
     private InetAddress srv;
-    private Ike ike;
+    private volatile Ike ike;
     private volatile Esp esp;
     /**
      * Старый Esp после rekey: принимаем пакеты, пока сервер не удалит старый SPI.
@@ -181,6 +182,22 @@ final class Tunnel {
      */
     private volatile long ikeRekeyAt;
     private volatile long ikeRekeySentAt;
+    /** Our rekey or Child Delete in flight, resent as it is (RFC 7296 §2.1); guarded by ikeLock. */
+    private byte[] ownReq;
+    private long ownTxAt, ownWait;
+    /** The Message ID of our Delete of the old Child SA, -1 if none (RFC 7296 §1.4.1); guarded by ikeLock. */
+    private int childDelId = -1;
+    private volatile long childDelAt;
+    /** Our Delete of the rekeyed IKE SA, resent until answered (RFC 7296 §2.1); guarded by ikeLock. */
+    private byte[] oldDel;
+    private int oldDelId;
+    private long oldDelTxAt, oldDelWait;
+    /** When the IKE SA was rekeyed (RFC 7296 §2.8). */
+    private volatile long oldSaAt;
+    /** The last request over the rekeyed IKE SA and our response (RFC 7296 §2.1); guarded by ikeLock. */
+    private byte[] oldPeerReq, oldPeerResp;
+    /** The last request of the server and our response to it (RFC 7296 §2.1); guarded by ikeLock. */
+    private byte[] peerReq, peerResp;
     private Thread main, rx, tx, kp;
     private volatile long keepSent, lastKeepAt;
     Tunnel(Tun tun, Vpn.Listener ev) {
@@ -382,32 +399,58 @@ final class Tunnel {
             byte[] r = null;
             int rc = 1;
             for (int round = 0; round < 2 && rc == 1; round++) {
-                r = exchange(ike.initRequest(srv.getAddress(), ikePort), ikePort, false, 0);
+                byte[] request;
+                // the handles of the handshake are used and freed under one lock,
+                // a disconnect cannot free them in use (RFC 7296 §1.4.1)
+                synchronized (ikeLock) {
+                    alive();
+                    request = ike.initRequest(srv.getAddress(), ikePort);
+                }
+                if (request == null) {
+                    fail(ike.error, false);
+                    return;
+                }
+                r = exchange(request, ikePort, false, 0);
                 if (r == null) {
                     fail("server does not respond", true);
                     return;
                 }
-                rc = ike.onInit(r);
+                synchronized (ikeLock) {
+                    alive();
+                    rc = ike.onInit(r); // RFC 7296 §1.2
+                }
             }
             if (rc != 0) {
                 fail(rc < 0 ? ike.error : "server keeps asking for a cookie", false);
                 return;
             }
             note("IKE_SA_INIT done");
-            byte[] req = ike.authRequest();
+            byte[] req;
+            synchronized (ikeLock) {
+                alive();
+                req = ike.authRequest(); // RFC 7296 §1.2
+            }
+            if (req == null) {
+                fail(ike.error, false);
+                return;
+            }
             for (int round = 0; req != null && round < 8; round++) {
-                r = exchange(req, natPort, true, ike.curId);
+                int sentId = Ike.messageId(req);
+                r = exchange(req, natPort, true, sentId);
                 if (r == null) {
                     fail("server does not answer IKE_AUTH", true);
                     return;
                 }
-                int sentId = ike.curId;
-                String err = ike.onAuth(r);
+                String err;
+                synchronized (ikeLock) {
+                    alive();
+                    err = ike.onAuth(r); // RFC 7296 §2.15
+                    if (err == null) ike.acked(sentId);
+                }
                 if (err != null) {
                     fail(err, false);
                     return;
                 }
-                ike.acked(sentId);
                 req = ike.next;
             }
             if (ike.esp == null) {
@@ -634,6 +677,54 @@ final class Tunnel {
         drainIkeActions();
     }
 
+    /** True while a rekey or a Child Delete of ours has no response (RFC 7296 §2.3). */
+    private boolean requestPending() {
+        return ike.childRekeyPending() || ike.ikeRekeyPending() || childDelId >= 0;
+    }
+
+    /** Remembers a request for its retransmission (RFC 7296 §2.1). */
+    private void keepRequest(byte[] request, long now) {
+        ownReq = request;
+        ownTxAt = now;
+        ownWait = rto;
+    }
+
+    /** Forgets the rekeyed IKE SA and our Delete of it (RFC 7296 §2.8). */
+    private void dropOldSa() {
+        ike.closeOldSa();
+        oldDel = null;
+    }
+
+    /**
+     * A message over the rekeyed IKE SA (RFC 7296 §2.8, §2.18): the response to
+     * our Delete, or a Delete or DPD request of the server (§1.4.1).
+     */
+    private void onOldSa(byte[] m, Ike.Rx x, List<Runnable> actions) {
+        if (x.response) {
+            if (oldDel != null && x.id == oldDelId && ike.oldAcked(x.id)) dropOldSa();
+            return;
+        }
+        if (x.exch != Ike.INFO) return;
+        boolean deleted = false;
+        for (Ike.Pl p : x.pl) {
+            // protocol 1 is the IKE SA (RFC 7296 §3.11)
+            if (p.type == Ike.DELETE && p.body.length >= 4 && p.body[0] == 1) deleted = true;
+        }
+        byte[] response = ike.oldResponse(x.id);
+        if (response == null) return;
+        oldPeerReq = m.clone();
+        oldPeerResp = response;
+        actions.add(() -> sendQuietIke(response));
+        if (deleted) dropOldSa();
+    }
+
+    /** Sends a response and saves it with its request (RFC 7296 §2.1). */
+    private void reply(byte[] request, byte[] response, List<Runnable> actions) {
+        peerReq = request.clone();
+        peerResp = response;
+        actions.add(() -> sendQuietIke(response));
+    }
+
     private void drainIkeActions() {
         synchronized (ikeActionsLock) {
             while (true) {
@@ -648,6 +739,15 @@ final class Tunnel {
     }
 
     private void onIkeLocked(byte[] m, List<Runnable> actions) {
+        // A retransmission has the same octets (RFC 7296 §2.1). It is matched
+        // before `open`, which gives nothing for a repeated request.
+        boolean current = peerReq != null && Arrays.equals(m, peerReq);
+        if (current || (oldPeerReq != null && Arrays.equals(m, oldPeerReq))) {
+            byte[] again = current ? peerResp : oldPeerResp;
+            lastIkeRx = System.currentTimeMillis();
+            actions.add(() -> sendQuietIke(again));
+            return;
+        }
         Ike.Rx x = ike.open(m);
         if (x == null) return;
         lastIkeRx = System.currentTimeMillis();
@@ -655,12 +755,24 @@ final class Tunnel {
         rxIke++;
         Log l = log;
         if (l != null) l.d("IKE from server: exch=" + x.exch + " resp=" + x.response
-                + " id=" + x.id + " payloads=" + x.pl.size());
+                + " id=" + x.id + " payloads=" + x.pl.size() + (x.old ? " (old SA)" : ""));
+        if (x.old) {
+            // its Message IDs are not those of the new SA (RFC 7296 §2.18)
+            onOldSa(m, x, actions);
+            return;
+        }
         if (x.response) {
-            ike.acked(x.id);
-            if (ike.childRekeyPending() && x.id == ike.childRekeyId()) {
-                int mode0 = ike.childMode();
-                Esp ne = ike.onRekeyChildResponse(x);
+            boolean childReply = ike.childRekeyPending() && x.id == ike.childRekeyId();
+            boolean ikeReply = ike.ikeRekeyPending() && x.id == ike.ikeRekeyId();
+            // The rekey calls of the crate mark their own response as answered
+            // and reject one that is already marked (RFC 7296 §2.2).
+            if (!childReply && !ikeReply && !ike.acked(x.id)) {
+                // a stray or a repeated response (RFC 7296 §2.1)
+                return;
+            }
+            if (childReply) {
+                int mode0 = ike.childRekeyGroup();
+                Esp ne = ike.onRekeyChildResponse(m);
                 if (ne != null) {
                     Esp oe = esp;
                     esp = ne;
@@ -668,15 +780,16 @@ final class Tunnel {
                         close(espOld);
                         espOld = oe;
                         espOldAt = System.currentTimeMillis();
-                        byte[] db = new byte[8];
-                        db[0] = 3;
-                        db[1] = 4;
-                        db[2] = 0;
-                        db[3] = 1;
-                        Crypto.put32(db, 4, oe.spiIn());      // RFC 7296 §1.4.1: SPI of inbound channel
-                        byte[] del = Crypto.cat(new byte[4], ike.seal(Ike.INFO, false, ike.nextId(),
-                                Collections.singletonList(new Ike.Pl(Ike.DELETE, db))));
-                        actions.add(() -> sendQuiet(del, natPort));
+                        // the Delete of the old Child SA (RFC 7296 §1.4.1: the SPI of the inbound channel)
+                        byte[] request = ike.infoRequest(Ike.items(false, Ike.spiBytes(oe.spiIn())));
+                        if (request != null) {
+                            byte[] del = Crypto.cat(new byte[4], request);
+                            actions.add(() -> sendQuiet(del, natPort));
+                            // it holds the window until answered (RFC 7296 §2.3)
+                            childDelId = Ike.messageId(request);
+                            childDelAt = System.currentTimeMillis();
+                            keepRequest(del, childDelAt);
+                        }
                         if (l != null) l.d("rekey Child done: newSpiOut=" + ne.spiOut()
                                 + " oldSpiOut=" + oe.spiOut());
                         String event = "Child rekey done: spi " + oe.spiOut() + " -> " + ne.spiOut();
@@ -689,20 +802,28 @@ final class Tunnel {
                     String event = "Child rekey failed: " + ike.error;
                     actions.add(() -> ev.onRekey(event));
                     ike.abortChildRekey();
-                    childRekeyAt = System.currentTimeMillis() + (ike.childMode() != mode0 && childRekeyFails++ < 4 ? 100 : 30_000L << Math.min(childRekeyFails++, 4));
+                    // one increment per failure, as before, but the back-off is computed once
+                    boolean regroup = ike.childRekeyGroup() != mode0 && childRekeyFails < 4;
+                    long wait = regroup ? 100 : 30_000L << Math.min(childRekeyFails, 4);
+                    childRekeyFails++;
+                    childRekeyAt = System.currentTimeMillis() + wait;
                 }
                 return;
             }
-            if (ike.ikeRekeyPending() && x.id == ike.ikeRekeyId()) {
-                Ike.IkeRekeyMaterial ikem = ike.onRekeyIkeResponse(x);
-                if (ikem != null) {
-                    // DELETE old IKE SA (RFC 7296 §2.8): sign with old keys and old sequence ID
-                    byte[] db = new byte[]{1, 0, 0, 0};
-                    byte[] del = Crypto.cat(new byte[4], ike.seal(Ike.INFO, false, ike.nextId(),
-                            Collections.singletonList(new Ike.Pl(Ike.DELETE, db))));
-                    ike.installRekeyedKeys(ikem, true);
-                    actions.add(() -> sendQuiet(del, natPort));
-                    if (l != null) l.d("IKE rekey done: DELETE old SA sent, nextId=0");
+            if (ikeReply) {
+                // the Delete of the old IKE SA (RFC 7296 §2.8): the crate signs it
+                // with the old keys, the old SA stays until the response
+                byte[] del = ike.onRekeyIkeResponse(m);
+                if (del != null) {
+                    byte[] message = Crypto.cat(new byte[4], del);
+                    actions.add(() -> sendQuiet(message, natPort));
+                    // the window of the old SA is its own (RFC 7296 §2.3)
+                    oldDel = message;
+                    oldDelId = Ike.messageId(del);
+                    oldSaAt = System.currentTimeMillis();
+                    oldDelTxAt = oldSaAt;
+                    oldDelWait = rto;
+                    if (l != null) l.d("IKE rekey done: DELETE old SA sent");
                     actions.add(() -> ev.onRekey("IKE rekey done"));
                     ikeRekeyAt = System.currentTimeMillis() + jitter(ikeLifetimeMs);
                 } else {
@@ -714,6 +835,11 @@ final class Tunnel {
                 }
                 return;
             }
+            if (x.id == childDelId) {
+                // the old Child SA is closed on both sides (RFC 7296 §1.4.1)
+                childDelId = -1;
+                return;
+            }
             if (x.id == dpdId && dpdReq != null) {
                 dpdReq = null;
                 dpdOk++;
@@ -723,29 +849,38 @@ final class Tunnel {
             if (x.id == migId && latch != null) latch.countDown();
             return;
         }
-        if (x.exch == Ike.CHILD && ike.peekRekeyProto(x) == 1) {
+        if (x.exch == Ike.CHILD && Ike.peekRekeyProto(x) == 1) {
             // ===== Inbound IKE SA rekey =====
-            if (ike.ikeRekeyPending()) {
-                if (l != null) l.d("IKE rekey collision: keeping our IKE, rejecting incoming");
+            // A Child rekey or Delete in flight counts too: its response needs
+            // this SA (RFC 7296 §2.25.2). So does an address update.
+            if (requestPending() || migLatch != null) {
+                // Collision: our request is in flight (RFC 7296 §2.8.1). The crate
+                // cannot refuse the request yet, so the request is dropped.
+                if (l != null) l.d("IKE rekey collision: keeping our IKE, dropping incoming");
                 actions.add(() -> ev.onRekey("IKE rekey collision: keeping our IKE"));
-                List<Ike.Pl> no = Collections.singletonList(Ike.notify(Ike.N_NO_ADDITIONAL_SAS, new byte[0]));
-                byte[] response = ike.seal(Ike.CHILD, true, x.id, no);
-                actions.add(() -> sendQuietIke(response));
                 return;
             }
-            Ike.IkeRekeyResp ir = ike.onIncomingIkeRekey(x);
-            if (ir == null) {
+            Ike.IkeReply answer = ike.ikeRespond(m);
+            if (answer == null) {
                 if (l != null) l.d("incoming IKE rekey failed: " + ike.error);
                 String event = "incoming IKE rekey failed: " + ike.error;
                 actions.add(() -> ev.onRekey(event));
-                List<Ike.Pl> no = Collections.singletonList(Ike.notify(Ike.N_NO_ADDITIONAL_SAS, new byte[0]));
-                byte[] response = ike.seal(Ike.CHILD, true, x.id, no);
-                actions.add(() -> sendQuietIke(response));
                 return;
             }
-            byte[] response = ike.seal(Ike.CHILD, true, x.id, ir.pls);
-            actions.add(() -> sendQuietIke(response));
-            ike.installRekeyedKeys(ir.material, false);
+            if (!answer.rekeyed) {
+                // refused: the SA stays (RFC 7296 §3.10.1)
+                reply(m, answer.response, actions);
+                return;
+            }
+            // the request belongs to the old SA now (RFC 7296 §2.18)
+            oldPeerReq = m.clone();
+            oldPeerResp = answer.response;
+            actions.add(() -> sendQuietIke(answer.response));
+            // the server deletes the old SA, we wait for it (RFC 7296 §2.8)
+            oldDel = null;
+            oldSaAt = System.currentTimeMillis();
+            // a DPD of the old SA is moot: the server is alive (RFC 7296 §2.4)
+            dpdReq = null;
             if (l != null) l.d("incoming IKE rekey done (initiator flag now cleared), nextId=0");
             actions.add(() -> ev.onRekey("IKE rekey done (responder)"));
             ikeRekeyAt = System.currentTimeMillis() + jitter(ikeLifetimeMs);
@@ -754,26 +889,25 @@ final class Tunnel {
         if (x.exch == Ike.CHILD) {
 
             if (ike.childRekeyPending()) {
-                // Collision: our rekey is in flight. RFC 7296 §2.8.1 -- initiator wins, reject incoming.
-                if (l != null) l.d("rekey collision: keeping our CHILD, rejecting incoming");
+                // Collision: our rekey is in flight (RFC 7296 §2.8.1). The crate
+                // cannot refuse the request yet, so the request is dropped.
+                if (l != null) l.d("rekey collision: keeping our CHILD, dropping incoming");
                 actions.add(() -> ev.onRekey("rekey collision: keeping our CHILD"));
-                List<Ike.Pl> no = Collections.singletonList(Ike.notify(Ike.N_NO_ADDITIONAL_SAS, new byte[0]));
-                byte[] response = ike.seal(Ike.CHILD, true, x.id, no);
-                actions.add(() -> sendQuietIke(response));
                 return;
             }
-            Ike.ChildRekeyResp rr = ike.onIncomingChildRekey(x);
+            Ike.Child rr = ike.childRespond(m);
             if (rr == null) {
                 if (l != null) l.d("incoming rekey failed: " + ike.error);
                 String event = "incoming rekey failed: " + ike.error;
                 actions.add(() -> ev.onRekey(event));
-                List<Ike.Pl> no = Collections.singletonList(Ike.notify(Ike.N_NO_ADDITIONAL_SAS, new byte[0]));
-                byte[] response = ike.seal(Ike.CHILD, true, x.id, no);
-                actions.add(() -> sendQuietIke(response));
                 return;
             }
-            byte[] response = ike.seal(Ike.CHILD, true, x.id, rr.pls);
-            actions.add(() -> sendQuietIke(response));
+            reply(m, rr.response, actions);
+            if (rr.esp == null) {
+                // the peer refused the rekey (RFC 7296 §2.8.1)
+                if (l != null) l.d("incoming rekey refused: " + ike.error);
+                return;
+            }
             Esp oe = esp;
             esp = rr.esp;
             if (oe != null) {
@@ -792,7 +926,7 @@ final class Tunnel {
         Esp curE = esp, oldE = espOld;
         long curOut = curE != null ? curE.spiOut() : ike.spiOut;
         long oldOut = oldE != null ? oldE.spiOut() : -1;
-        List<Ike.Pl> reply = new ArrayList<>();
+        List<byte[]> del = new ArrayList<>();
         for (Ike.Pl p : x.pl) {
             if (p.type != Ike.DELETE || p.body.length < 4) continue;
             int proto = p.body[0] & 0xff, size = p.body[1] & 0xff, cnt = Crypto.u16(p.body, 2);
@@ -801,9 +935,7 @@ final class Tunnel {
                 long s = Crypto.u32(p.body, 4 + 4 * i);
                 if (oldE != null && s == oldOut) {
                     // server closes old Child SA after rekey: respond Delete for inbound SPI (§1.4.1)
-                    byte[] rd = new byte[]{3, 4, 0, 1, 0, 0, 0, 0};
-                    Crypto.put32(rd, 4, oldE.spiIn());
-                    reply.add(new Ike.Pl(Ike.DELETE, rd));
+                    del.add(Ike.spiBytes(oldE.spiIn()));
                 } else if (s == curOut) {
                     gone = true;
                 }
@@ -811,8 +943,8 @@ final class Tunnel {
         }
         if (x.pl.isEmpty())
             srvDpd++;                    // empty INFORMATIONAL from server = server DPD
-        byte[] response = ike.seal(Ike.INFO, true, x.id, reply);
-        actions.add(() -> sendQuietIke(response));
+        byte[] response = ike.infoResponse(x.id, Ike.items(false, del.toArray(new byte[0][])));
+        if (response != null) reply(m, response, actions);
         if (gone) actions.add(() -> lost("server closed the tunnel"));
     }
 
@@ -852,6 +984,11 @@ final class Tunnel {
                     healSeries.reset();
                     if (graceUntil <= now) graceUntil = now + graceMs;
                     dpdNow = true;
+                    // time asleep is not silence of the server (RFC 7296 §2.4)
+                    childRekeySentAt = now;
+                    ikeRekeySentAt = now;
+                    childDelAt = now;
+                    oldSaAt = now;
                     wdRx = rxEsp;
                     wdTx = txPk;
                     wdIke = rxIke;
@@ -944,6 +1081,11 @@ final class Tunnel {
                     lastRx = now;
                     dpdNow = true;
                     pinged = false;
+                    // time offline is not silence of the server (RFC 7296 §2.4)
+                    childRekeySentAt = now;
+                    ikeRekeySentAt = now;
+                    childDelAt = now;
+                    oldSaAt = now;
                     continue;
                 }
 
@@ -1002,11 +1144,15 @@ final class Tunnel {
 
                 List<Runnable> actions = new ArrayList<>();
                 synchronized (ikeLock) {
-                    if (dpdReq == null && idle >= dpdMs && now - dpdSentAt >= dpdMs) {
+                    // one request of ours at a time (RFC 7296 §2.3)
+                    if (dpdReq == null && !requestPending() && idle >= dpdMs && now - dpdSentAt >= dpdMs) {
                         dpdNow = false;
-                        dpdId = ike.nextId();
+                        byte[] request = ike.dpdRequest();
+                        if (request != null) {
+                            dpdId = ike.dpdId();
+                            dpdReq = Crypto.cat(new byte[4], request);
+                        }
                         dpdSentAt = now;
-                        dpdReq = Crypto.cat(new byte[4], ike.seal(Ike.INFO, false, dpdId, new ArrayList<>()));
                         lastDpd = 0;
                     }
 
@@ -1018,13 +1164,15 @@ final class Tunnel {
                     }
 
                     // ===== Child SA rekey (RFC 7296 §2.8.2) =====
-                    if (childRekeyAt > 0 && now >= childRekeyAt && up && online && !ike.childRekeyPending()) {
+                    if (childRekeyAt > 0 && now >= childRekeyAt && up && online
+                            && dpdReq == null && migLatch == null && !requestPending()) {
                         Esp cur = esp;
-                        List<Ike.Pl> pls = cur == null ? null : ike.rekeyChildPl(cur.spiIn());
-                        if (pls != null) {
+                        byte[] request = cur == null ? null : ike.childRekeyRequest(cur.spiIn());
+                        if (request != null) {
                             int rid = ike.childRekeyId();
-                            byte[] req = Crypto.cat(new byte[4], ike.seal(Ike.CHILD, false, rid, pls));
+                            byte[] req = Crypto.cat(new byte[4], request);
                             actions.add(() -> sendQuiet(req, natPort));
+                            keepRequest(req, now);
                             childRekeySentAt = now;
                             childRekeyAt = 0;
                             Log l = log;
@@ -1033,12 +1181,6 @@ final class Tunnel {
                             actions.add(() -> ev.onRekey(event));
                         }
                     }
-                    if (ike.childRekeyPending() && now - childRekeySentAt > CHILD_REKEY_TIMEOUT_MS) {
-                        ike.abortChildRekey();
-                        childRekeyAt = now + 30_000;
-                        Log l = log;
-                        if (l != null) l.d("rekey Child: no response, retry in 30s");
-                    }
                     if (espOld != null && now - espOldAt > ESP_OLD_KEEP_MS) {
                         close(espOld);
                         espOld = null;
@@ -1046,12 +1188,13 @@ final class Tunnel {
                     Log l = log;
                     // ===== IKE SA rekey (RFC 7296 §2.8). No overlap with Child rekey =====
                     if (ikeRekeyAt > 0 && now >= ikeRekeyAt && up && online
-                            && !ike.ikeRekeyPending() && !ike.childRekeyPending()) {
-                        List<Ike.Pl> pls = ike.rekeyIkePl();
-                        if (pls != null) {
+                            && dpdReq == null && migLatch == null && !requestPending()) {
+                        byte[] request = ike.ikeRekeyRequest();
+                        if (request != null) {
                             int rid = ike.ikeRekeyId();
-                            byte[] req = Crypto.cat(new byte[4], ike.seal(Ike.CHILD, false, rid, pls));
+                            byte[] req = Crypto.cat(new byte[4], request);
                             actions.add(() -> sendQuiet(req, natPort));
+                            keepRequest(req, now);
                             ikeRekeySentAt = now;
                             ikeRekeyAt = 0;
                             if (l != null) l.d("IKE rekey: sent id=" + rid);
@@ -1059,10 +1202,36 @@ final class Tunnel {
                             actions.add(() -> ev.onRekey(event));
                         }
                     }
-                    if (ike.ikeRekeyPending() && now - ikeRekeySentAt > IKE_REKEY_TIMEOUT_MS) {
-                        ike.abortIkeRekey();
-                        ikeRekeyAt = now + 30_000;
-                        if (l != null) l.d("IKE rekey: no response, retry in 30s");
+                    if (requestPending()) {
+                        boolean ikeSa = ike.ikeRekeyPending();
+                        long since = ikeSa ? ikeRekeySentAt
+                                : ike.childRekeyPending() ? childRekeySentAt : childDelAt;
+                        if (now - since > (ikeSa ? IKE_REKEY_TIMEOUT_MS : CHILD_REKEY_TIMEOUT_MS)) {
+                            // an unanswered request means a dead IKE SA, a new
+                            // Message ID must not follow it (RFC 7296 §2.4)
+                            actions.add(() -> lost("server does not answer our request"));
+                        } else if (online && now - ownTxAt >= ownWait) {
+                            // the same octets, with a growing delay (RFC 7296 §2.1)
+                            byte[] again = ownReq;
+                            actions.add(() -> sendQuiet(again, natPort));
+                            ownTxAt = now;
+                            ownWait = (long) (ownWait * RTO_BASE);
+                            if (l != null) l.d("request: retransmit");
+                        }
+                    }
+                    if (ike.hasOldSa()) {
+                        if (now - oldSaAt > OLD_SA_KEEP_MS) {
+                            // the Delete never finished, the old SA is given up
+                            // (RFC 7296 §2.4)
+                            if (l != null) l.d("old IKE SA: timeout, closed");
+                            dropOldSa();
+                        } else if (oldDel != null && online && now - oldDelTxAt >= oldDelWait) {
+                            // our Delete again, the same octets (RFC 7296 §2.1)
+                            byte[] again = oldDel;
+                            actions.add(() -> sendQuiet(again, natPort));
+                            oldDelTxAt = now;
+                            oldDelWait = (long) (oldDelWait * RTO_BASE);
+                        }
                     }
                     ikeActions.addAll(actions);
                 }
@@ -1087,9 +1256,11 @@ final class Tunnel {
         int expectedSeries = healSeries.series();
         daemon(() -> {
             DatagramSocket ps = null;
+            Ike k = null;
             try {
-                Ike k = new Ike(a[0], a[1], a[2], a[3], a[4]);
+                k = new Ike(a[0], a[1], a[2], a[3], a[4]);
                 byte[] req = k.initRequest(srv.getAddress(), ikePort);
+                if (req == null) return;
                 ps = new DatagramSocket();
                 if (!tun.protect(ps)) return;
                 ps.setSoTimeout(3000);
@@ -1111,6 +1282,7 @@ final class Tunnel {
                 // no response
             } finally {
                 if (ps != null) ps.close();
+                if (k != null) k.close();
                 probing.set(false);
             }
         }, "vpn-probe");
@@ -1199,17 +1371,26 @@ final class Tunnel {
                 DatagramSocket old = sock;
                 sock = ns;                                    // subsequent ESP and keepalives use new socket
                 if (old != null) old.close();                 // rxLoop picks up new socket
-                for (int i = 0; i < 40 && dpdReq != null && !closed.get(); i++) {
+                for (int i = 0; i < 40 && !closed.get(); i++) {
                     byte[] pend = dpdReq;
-                    if (pend != null && i % 10 == 0) sendQuiet(pend, natPort);
+                    synchronized (ikeLock) {
+                        // our pending request goes first (RFC 7296 §2.3)
+                        if (pend == null && requestPending()) pend = ownReq;
+                    }
+                    if (pend == null) break;
+                    if (i % 10 == 0) sendQuiet(pend, natPort);
                     Thread.sleep(50);
                 }
                 byte[] req;
                 synchronized (ikeLock) {
-                    migId = ike.nextId();
+                    if (requestPending()) return false;
+                    byte[] request = ike.mobikeUpdate(srv.getAddress(), natPort);
+                    if (request == null) {
+                        return false;
+                    }
+                    migId = ike.mobikeId();
                     migLatch = l;
-                    req = Crypto.cat(new byte[4],
-                            ike.seal(Ike.INFO, false, migId, ike.mobikeUpdate(srv.getAddress(), natPort)));
+                    req = Crypto.cat(new byte[4], request);
                     ikeActions.add(() -> sendQuiet(req, natPort));
                 }
                 drainIkeActions();
@@ -1293,13 +1474,11 @@ final class Tunnel {
         List<byte[]> msgs = new ArrayList<>();
         try {
             synchronized (ikeLock) {
-                if (!(up || k.esp != null || k.curId > 0)) return;
-                List<Ike.Pl> del = Collections.singletonList(new Ike.Pl(Ike.DELETE, new byte[]{1, 0, 0, 0}));
-                int lo = k.ackFloor(), hi = k.nextId();
-                if (hi - lo > 7) lo = hi - 7;
-                for (int id = lo; id <= hi; id++) {
-                    msgs.add(Crypto.cat(new byte[4], k.seal(Ike.INFO, false, id, del)));
-                }
+                if (!(up || k.esp != null || k.hasSa())) return;
+                // the Delete of the IKE SA (RFC 7296 §1.4.1): the crate signs it
+                // with the keys of the SA that it deletes
+                byte[] request = k.deleteIkeSa();
+                if (request != null) msgs.add(Crypto.cat(new byte[4], request));
             }
         } catch (RuntimeException e) {
             return;
@@ -1336,7 +1515,15 @@ final class Tunnel {
         close(esp);
         close(espOld);
         Ike k = ike;
-        if (k != null) close(k.esp);
+        if (k != null) {
+            // another thread may be inside a call with the IKE SA: its handle is
+            // freed only between such calls (RFC 7296 §1.4.1, closing of the SA)
+            synchronized (ikeLock) {
+                // read under the lock: the handshake sets it there (RFC 7296 §2.17)
+                close(k.esp);
+                k.close();
+            }
+        }
         for (Thread t : new Thread[]{main, rx, tx, kp}) {
             if (t != null && t != Thread.currentThread()) t.interrupt();
         }
